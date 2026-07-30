@@ -24,7 +24,9 @@
         preferBroad: false,
         blockedBroad: false,
         blindOpacity: 50,
-        autoHarvest: true
+        autoHarvest: true,
+        hWheel: true,      // 마우스 휠로 가로 목록 넘기기
+        hDrag: true        // 마우스로 잡아 끌어서 가로 목록 넘기기
     };
 
     let cfg = { ...defaults, ...GM_getValue(KEY, {}) };
@@ -49,7 +51,6 @@
             'display:flex; flex-direction:column; gap:3px; align-items:flex-end; padding:3px 0; transition:right .18s, opacity .18s;';
         document.body.appendChild(dock);
         cdDragSetup(dock);
-        cdOverlapWatch(dock);
         return dock;
     }
 
@@ -79,46 +80,48 @@
         });
     }
 
-    // 이전 버전은 role=dialog 가 문서에 하나라도 있으면 독을 숨겼다.
-    // 케덕은 Radix UI를 써서 "닫힌" 모달도 DOM에 남겨두기 때문에,
-    // 메인 화면에서 독이 아예 안 보이는 원인이었다. (실제로 보고된 증상)
-    // 이제는 화면에 실제로 보이고 독과 좌표까지 겹치는 경우에만 비켜준다.
-    function cdOverlapWatch(dock) {
-        setInterval(() => {
-            const r = dock.getBoundingClientRect();
-            let hide = false;
-            document.querySelectorAll('[role="dialog"], [role="menu"], [aria-modal="true"]').forEach(m => {
-                if (hide) return;
-                if (m.id && m.id.indexOf('cd') === 0) return;
-                if (m.closest('#cd-dock')) return;
-                const state = m.getAttribute('data-state');
-                if (state && state !== 'open') return;
-                const mr = m.getBoundingClientRect();
-                if (mr.width < 24 || mr.height < 24) return;
-                if (mr.right > r.left && mr.left < r.right && mr.bottom > r.top && mr.top < r.bottom) hide = true;
-            });
-            dock.style.opacity = hide ? '0' : '1';
-            dock.style.pointerEvents = hide ? 'none' : 'auto';
-        }, 500);
-    }
+    // 버튼은 어떤 상황에서도 숨기지 않는다.
+    // 이전 버전은 케덕 모달과 겹치면 잠깐 숨겼는데, 케덕은 Radix UI라 닫힌 모달도
+    // DOM에 남아 있어서 메인 화면에서 버튼이 아예 안 보이는 사고가 났다.
+    // 가리면 ⠿ 를 잡고 옮기면 된다. 숨기는 판단은 스크립트가 하지 않는다.
+    let cdSpec = null;
 
     function cdAddLauncher(slot, label, title, color, onClick) {
+        cdSpec = { slot, label, title, color, onClick };
+        return cdMountLauncher();
+    }
+
+    function cdMountLauncher() {
+        if (!cdSpec) return null;
         const dock = cdDock();
-        const b = document.createElement('button');
+        let b = dock.querySelector('button[data-slot="' + cdSpec.slot + '"]');
+        if (b) return b;
+
+        b = document.createElement('button');
         b.type = 'button';
-        b.textContent = label;
-        b.title = title;
-        b.dataset.slot = String(slot);
-        b.style.cssText = 'width:32px; height:32px; border:none; border-radius:9px 0 0 9px; cursor:pointer;' +
-            'background:' + color + '; color:#111; font-size:14px; line-height:1; flex:0 0 auto; position:relative;' +
-            'box-shadow:-2px 2px 7px rgba(0,0,0,.5);';
-        b.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
+        b.textContent = cdSpec.label;
+        b.title = cdSpec.title;
+        b.dataset.slot = String(cdSpec.slot);
+        b.style.cssText = 'width:34px; height:34px; border:none; border-radius:9px 0 0 9px; cursor:pointer;' +
+            'background:' + cdSpec.color + '; color:#111; font-size:15px; line-height:1; flex:0 0 auto; position:relative;' +
+            'box-shadow:-2px 2px 8px rgba(0,0,0,.6); outline:1px solid rgba(255,255,255,.25);';
+        b.addEventListener('click', (e) => { e.stopPropagation(); cdSpec.onClick(); });
         dock.appendChild(b);
         Array.from(dock.children)
             .sort((x, y) => (+x.dataset.slot || 99) - (+y.dataset.slot || 99))
             .forEach(el => dock.appendChild(el));
         return b;
     }
+
+    // 케덕은 SPA라서 화면을 갈아치울 때 우리 버튼이 같이 날아갈 수 있다.
+    // 사라졌으면 다시 붙인다.
+    setInterval(() => {
+        if (!cdSpec) return;
+        const dock = document.getElementById('cd-dock');
+        if (!dock || !document.body.contains(dock) || !dock.querySelector('button[data-slot="' + cdSpec.slot + '"]')) {
+            cdMountLauncher();
+        }
+    }, 1500);
 
     // 패널이 열리면 독을 패널 왼쪽으로 밀어서 버튼이 패널에 겹치지 않게 한다.
     function cdDockOffset(px) {
@@ -231,6 +234,17 @@
             <div class="cdm-chipbox" id="cdm-box-cre"><input type="text" id="cdm-in-cre" placeholder="@아이디 입력 후 Enter"></div>
             <span class="cdm-help"><b>패널을 열 필요 없이</b> 목록의 카드에 마우스를 올리면 우측 상단에 🚫 버튼이 뜹니다. 그걸 누르면 그 제작자가 바로 차단됩니다.</span>
 
+            <div class="cdm-sec">가로 목록 넘기기</div>
+            <div class="cdm-row">
+                <input type="checkbox" id="cdm-hwheel" ${cfg.hWheel ? 'checked' : ''}>
+                <label for="cdm-hwheel">마우스 휠로 좌우로 넘기기</label>
+            </div>
+            <div class="cdm-row">
+                <input type="checkbox" id="cdm-hdrag" ${cfg.hDrag ? 'checked' : ''}>
+                <label for="cdm-hdrag">잡아 끌어서 밀기 (손 떼면 미끄러짐)</label>
+            </div>
+            <span class="cdm-help">메인의 가로로 늘어선 캐릭터 줄에 적용됩니다. 휠은 <b>끝에 닿으면</b> 원래대로 페이지 세로 스크롤로 넘어가고, 끌기는 <b>6px 이상 움직였을 때만</b> 드래그로 보기 때문에 카드 클릭을 방해하지 않습니다.</span>
+
             <div class="cdm-sec">케덕 숨김/차단 목록 가져오기</div>
             <div class="cdm-row">
                 <input type="checkbox" id="cdm-auto" ${cfg.autoHarvest ? 'checked' : ''}>
@@ -257,6 +271,8 @@
         q('#cdm-broad-pref').addEventListener('change', e => { cfg.preferBroad = e.target.checked; save(); });
         q('#cdm-broad-blk').addEventListener('change', e => { cfg.blockedBroad = e.target.checked; save(); });
         q('#cdm-auto').addEventListener('change', e => { cfg.autoHarvest = e.target.checked; save(); });
+        q('#cdm-hwheel').addEventListener('change', e => { cfg.hWheel = e.target.checked; GM_setValue(KEY, cfg); });
+        q('#cdm-hdrag').addEventListener('change', e => { cfg.hDrag = e.target.checked; GM_setValue(KEY, cfg); });
         q('#cdm-op').addEventListener('input', e => {
             cfg.blindOpacity = +e.target.value;
             q('#cdm-op-v').textContent = cfg.blindOpacity + '%';
@@ -558,6 +574,109 @@
         setTimeout(() => t.remove(), 2000);
     }
 
+    /* ===================== 가로 목록 스크롤 =====================
+       케덕 메인은 섹션마다 캐릭터가 가로로 늘어서 있는데, 기본 상태로는
+       휠을 굴려도 세로만 움직여서 좌우로 넘기기가 불편하다.
+       휠을 가로 이동으로 바꿔주고, 마우스로 잡아 끌어서 밀 수 있게 한다.
+       둘 다 감속을 넣어서 뚝뚝 끊기지 않게 만든다. */
+    const hs = { row: null, target: 0, raf: 0 };
+
+    function scrollableRow(node) {
+        let el = node;
+        for (let i = 0; i < 7 && el && el !== document.body; i++) {
+            if (el.nodeType === 1 && !el.closest('#cdm-panel, #cd-dock')) {
+                if (el.scrollWidth - el.clientWidth > 24) {
+                    const ox = getComputedStyle(el).overflowX;
+                    if (ox === 'auto' || ox === 'scroll') return el;
+                }
+            }
+            el = el.parentElement;
+        }
+        return null;
+    }
+
+    function glideTo(row, target) {
+        const max = row.scrollWidth - row.clientWidth;
+        hs.row = row;
+        hs.target = Math.max(0, Math.min(max, target));
+        if (hs.raf) return;
+        const step = () => {
+            if (!hs.row || !document.body.contains(hs.row)) { hs.raf = 0; return; }
+            const d = hs.target - hs.row.scrollLeft;
+            if (Math.abs(d) < 0.6) { hs.row.scrollLeft = hs.target; hs.raf = 0; return; }
+            hs.row.scrollLeft += d * 0.22;      // 남은 거리의 일부만 이동 → 자연스러운 감속
+            hs.raf = requestAnimationFrame(step);
+        };
+        hs.raf = requestAnimationFrame(step);
+    }
+
+    let suppressClickUntil = 0;
+    let drag = null;
+
+    function setupHScroll() {
+        document.addEventListener('wheel', (e) => {
+            if (!cfg.hWheel) return;
+            if (e.ctrlKey || e.altKey) return;                       // 확대/브라우저 제스처는 건드리지 않음
+            if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;     // 이미 가로 휠이면 그대로 둔다
+            const row = scrollableRow(e.target);
+            if (!row) return;
+
+            const max = row.scrollWidth - row.clientWidth;
+            const base = (hs.row === row && hs.raf) ? hs.target : row.scrollLeft;
+            const next = base + e.deltaY * 1.7;
+            // 이미 끝에 닿았으면 페이지 세로 스크롤을 막지 않는다
+            if ((next <= 0 && row.scrollLeft <= 0) || (next >= max && row.scrollLeft >= max)) return;
+
+            e.preventDefault();
+            glideTo(row, next);
+        }, { passive: false });
+
+        document.addEventListener('mousedown', (e) => {
+            if (!cfg.hDrag || e.button !== 0) return;
+            const row = scrollableRow(e.target);
+            if (!row) return;
+            drag = { row, sx: e.clientX, sl: row.scrollLeft, moved: false, last: e.clientX, v: 0, t: performance.now() };
+        });
+
+        document.addEventListener('mousemove', (e) => {
+            if (!drag) return;
+            const dx = e.clientX - drag.sx;
+            if (!drag.moved && Math.abs(dx) < 6) return;   // 6px 넘게 움직여야 드래그로 인정 (카드 클릭 보호)
+            if (!drag.moved) {
+                drag.moved = true;
+                document.body.style.userSelect = 'none';
+                drag.row.style.cursor = 'grabbing';
+                if (hs.raf) { cancelAnimationFrame(hs.raf); hs.raf = 0; }
+            }
+            drag.row.scrollLeft = drag.sl - dx;
+            const now = performance.now();
+            const dt = Math.max(1, now - drag.t);
+            drag.v = (e.clientX - drag.last) / dt;
+            drag.last = e.clientX;
+            drag.t = now;
+            e.preventDefault();
+        });
+
+        document.addEventListener('mouseup', () => {
+            if (!drag) return;
+            const d = drag;
+            drag = null;
+            document.body.style.userSelect = '';
+            d.row.style.cursor = '';
+            if (!d.moved) return;
+            suppressClickUntil = Date.now() + 260;             // 밀고 나서 카드가 열리지 않게
+            glideTo(d.row, d.row.scrollLeft - d.v * 240);      // 손을 뗀 속도만큼 더 미끄러짐
+        });
+
+        // 드래그 직후의 클릭만 삼킨다
+        document.addEventListener('click', (e) => {
+            if (Date.now() < suppressClickUntil) {
+                e.preventDefault();
+                e.stopPropagation();
+            }
+        }, true);
+    }
+
     /* ===================== 구동 ===================== */
     let timer = null;
     function schedule() {
@@ -566,14 +685,24 @@
     }
 
     function start() {
-        const panel = buildPanel();
+        // 버튼을 가장 먼저 만든다.
+        // 예전에는 패널을 먼저 만들었는데, 그 과정에서 뭐 하나라도 터지면
+        // 버튼 자체가 안 생겨서 "메인에 아무것도 안 뜬다"가 됐다.
+        let panel = null;
+
         cdAddLauncher(CD_SLOT, '🎯', '메인 필터 — 태그 강조 / 제작자 차단', '#FFD700', () => {
+            if (!panel) {
+                try { panel = buildPanel(); }
+                catch (err) { console.error('[케덕 1번] 패널 생성 실패', err); return; }
+            }
             const on = panel.style.display === 'block';
             panel.style.display = on ? 'none' : 'block';
             cdDockOffset(on ? 0 : panel.offsetWidth);
+            if (!on) { renderHarvest(); apply(); }
         });
 
-        apply();
+        try { setupHScroll(); } catch (err) { console.error('[케덕 1번] 가로 스크롤 초기화 실패', err); }
+        try { apply(); } catch (err) { console.error('[케덕 1번] 필터 적용 실패', err); }
 
         // 카드가 새로 붙을 때만 다시 계산. 채팅 스트리밍 같은 잡다한 변화에는 반응하지 않는다.
         let pending = false;
@@ -582,9 +711,10 @@
             for (const m of muts) {
                 for (const n of m.addedNodes) {
                     if (n.nodeType !== 1) continue;
-                    if (n.matches?.('a[href*="/character"]') || n.querySelector?.('a[href*="/character"]')) {
+                    if ((n.matches && n.matches('a[href*="/character"]')) ||
+                        (n.querySelector && n.querySelector('a[href*="/character"]'))) {
                         pending = true;
-                        setTimeout(() => { pending = false; apply(); }, 250);
+                        setTimeout(() => { pending = false; try { apply(); } catch (e) {} }, 250);
                         return;
                     }
                 }
@@ -592,7 +722,9 @@
         }).observe(document.body, { childList: true, subtree: true });
 
         // 관리 창 감시는 가벼운 폴링으로 (DOM 옵저버보다 부하가 훨씬 적다)
-        setInterval(harvestTick, 700);
+        setInterval(() => { try { harvestTick(); } catch (e) {} }, 700);
+
+        console.log('[케덕 1번] 실행됨 · 버튼 슬롯 1 등록 완료');
     }
 
     if (document.readyState === 'loading') {
