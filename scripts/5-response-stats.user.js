@@ -110,13 +110,17 @@
         }
     }, 1500);
 
-    function cdDockOffset(px) {
-        cdDock().style.right = (px || 0) + 'px';
+    // 독은 항상 오른쪽 끝에 고정한다. 패널들이 right:40px 로 비켜 앉아 있어서 겹치지 않는다.
+    // 예전에는 패널을 열 때 독을 패널 폭만큼 밀었는데, 되돌리지 못하는 경로가 있어서
+    // 메인 화면에서 독이 right:400px 인 채로 화면 중앙에 떠 있는 사고가 났다. (진단 리포트로 확인)
+    // 인자는 받기만 하고 무시한다 — 잘못 남은 위치도 이 함수가 호출될 때 원복된다.
+    function cdDockOffset() {
+        cdDock().style.right = '0px';
     }
 
     GM_addStyle(`
         #cds-panel {
-            display:none; position:fixed; top:0; right:0; bottom:0; width:420px; max-width:96vw;
+            display:none; position:fixed; top:0; right:40px; bottom:0; width:420px; max-width:96vw;
             background:#0f1116; color:#e6e9ef; z-index:2147481300; box-sizing:border-box; padding:18px;
             border-left:1px solid #232833; box-shadow:-10px 0 34px rgba(0,0,0,.65); overflow-y:auto; font-size:13px;
         }
@@ -179,16 +183,37 @@
        로 칠한다. 이 CSS 변수 이름이 곧 화자 구분이므로, 클래스명 대신 이걸 쓴다. */
     const MSG_SEL = 'div[class*="contain:paint"]';
 
+    // 실제 확인된 색 변수는 3종이다:
+    //   --color-char-message  캐릭터 대사
+    //   --color-user-message  내 대사
+    //   --color-desc-message  지문 (캐릭터도 쓰고 내가 쓴 지문에도 쓰인다)
+    // desc 는 화자 구분이 아니라 "지문"이라는 표시일 뿐인데,
+    // 이전 버전은 desc 를 캐릭터 신호로 취급해서 내 메시지를 전부 캐릭터로 세고 있었다.
+    // (내 메시지 블록에도 desc span 이 섞여 있다 — 진단으로 확인됨)
+    // 그래서 char / user 변수만 화자 판정에 쓴다.
     function classify(el) {
         const html = el.innerHTML || '';
-        if (/--color-(char|desc)-message/.test(html)) return 'char';
-        const m = html.match(/--color-([a-z]+)-message/);
-        if (m) {
-            if (/user|player|my|me/.test(m[1])) return 'me';
-            return 'other';
+        const u = (html.match(/--color-user-message/g) || []).length;
+        const c = (html.match(/--color-char-message/g) || []).length;
+        if (u && c) return u >= c ? 'me' : 'char';
+        if (u) return 'me';
+        if (c) return 'char';
+
+        // 대사가 없고 지문만 있는 메시지는 변수로 구분이 안 된다. 이때는 구조로 판단한다.
+        // 확인된 구조: 한 턴이 #chat-message-{번호} 로 묶이고,
+        //   내 메시지는 그 안의 .mb-4 래퍼 안에, 캐릭터 메시지는 직속 자식으로 들어간다.
+        const p = el.parentElement;
+        if (p) {
+            if (p.classList && p.classList.contains('mb-4')) return 'me';
+            if (p.id && /^chat-message-/.test(p.id)) return 'char';
         }
-        // CSS 변수가 없는 블록은 내가 쓴 메시지로 본다 (케덕은 내 입력은 꾸미지 않고 그대로 출력)
-        return 'me';
+        return 'other';
+    }
+
+    // 한 턴을 묶는 컨테이너 id (#chat-message-505883392). 중복 집계 방지에 쓴다.
+    function turnId(el) {
+        const host = el.closest('[id^="chat-message-"]');
+        return host ? host.id : '';
     }
 
     function scanMessages() {
@@ -231,38 +256,58 @@
         return SLUG_RE.test(a) || SLUG_EXACT.test(a);
     }
 
+    // 이름 span 은 좁은 화면에서 hidden 클래스가 붙어 렌더되지 않는다.
+    // 그러면 innerText 는 빈 문자열이 되므로 반드시 textContent 를 읽어야 한다.
+    function btnLabel(btn) {
+        if (!btn) return '';
+        const span = btn.querySelector('span');
+        const t = ((span ? span.textContent : btn.textContent) || '').trim().replace(/\s+/g, ' ');
+        return t.length <= 30 ? t : '';
+    }
+
     function detectModel() {
-        // 1) 모델 선택창이 열려 있으면 선택된 항목이 가장 정확하다
+        // 1) 케덕이 모델 선택 버튼에 직접 달아둔 표식. 가장 확실하다.
+        //    <button data-tour="chat-model-selector"><img alt="gemini-2.5-pro"><span>Gemini 2.5 Pro</span>
+        const anchor = document.querySelector('[data-tour="chat-model-selector"]');
+        if (anchor) {
+            const t = btnLabel(anchor);
+            if (t && NAME_RE.test(t)) return t;
+            const img = anchor.querySelector('img[alt]');
+            if (img && isModelSlug(img.getAttribute('alt'))) return prettySlug(img.getAttribute('alt'));
+            if (t) return t;
+        }
+
+        // 2) 모델 선택창이 열려 있으면 선택된 항목
         const picked = document.querySelector('button.bg-background-900.shadow-lg img[alt]');
         if (picked && isModelSlug(picked.getAttribute('alt'))) {
-            const label = picked.closest('button')?.querySelector('.text-left');
-            if (label && label.textContent.trim()) return label.textContent.trim();
+            const label = picked.closest('button');
+            const t = label ? (label.querySelector('.text-left') || {}).textContent : '';
+            if (t && t.trim()) return t.trim();
             return prettySlug(picked.getAttribute('alt'));
         }
 
-        // 2) 입력창 주변의 모델 버튼 (슬러그 이미지 + 이름)
+        // 3) 입력창 주변의 모델 아이콘
         const input = findInput();
         const scope = input ? (input.closest('form') || input.parentElement?.parentElement || document) : document;
         for (const img of scope.querySelectorAll('img[alt]')) {
             if (!isModelSlug(img.getAttribute('alt'))) continue;
-            const btn = img.closest('button, [role="button"]');
-            const t = btn ? (btn.innerText || '').trim() : '';
-            if (t && t.length <= 30 && NAME_RE.test(t)) return t.replace(/\s+/g, ' ');
+            const t = btnLabel(img.closest('button, [role="button"]'));
+            if (t && NAME_RE.test(t)) return t;
             return prettySlug(img.getAttribute('alt'));
         }
 
-        // 3) 화면 전체에서 슬러그 이미지
+        // 4) 화면 전체에서 슬러그 이미지
         for (const img of document.querySelectorAll('img[alt]')) {
             if (!isModelSlug(img.getAttribute('alt'))) continue;
-            const btn = img.closest('button, [role="button"]');
-            const t = btn ? (btn.innerText || '').trim() : '';
-            if (t && t.length <= 30 && NAME_RE.test(t)) return t.replace(/\s+/g, ' ');
+            const t = btnLabel(img.closest('button, [role="button"]'));
+            if (t && NAME_RE.test(t)) return t;
+            return prettySlug(img.getAttribute('alt'));
         }
 
-        // 4) 텍스트만으로
+        // 5) 텍스트만으로
         for (const el of document.querySelectorAll('button, [role="button"]')) {
-            const t = (el.innerText || '').trim();
-            if (t && t.length <= 30 && NAME_RE.test(t)) return t.replace(/\s+/g, ' ');
+            const t = btnLabel(el);
+            if (t && NAME_RE.test(t)) return t;
         }
         return '알 수 없음';
     }

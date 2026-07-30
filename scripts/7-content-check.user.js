@@ -97,8 +97,12 @@
         }
     }, 1500);
 
-    function cdDockOffset(px) {
-        cdDock().style.right = (px || 0) + 'px';
+    // 독은 항상 오른쪽 끝에 고정한다. 패널들이 right:40px 로 비켜 앉아 있어서 겹치지 않는다.
+    // 예전에는 패널을 열 때 독을 패널 폭만큼 밀었는데, 되돌리지 못하는 경로가 있어서
+    // 메인 화면에서 독이 right:400px 인 채로 화면 중앙에 떠 있는 사고가 났다. (진단 리포트로 확인)
+    // 인자는 받기만 하고 무시한다 — 잘못 남은 위치도 이 함수가 호출될 때 원복된다.
+    function cdDockOffset() {
+        cdDock().style.right = '0px';
     }
 
     /* ===================== 필드 인식 =====================
@@ -106,47 +110,66 @@
          details.first_mes.0.title / .secrets / .writing_guide / .persona_guide
        그리고 각 칸 옆에 "1 / 10,000" 형태로 한도를 직접 표시한다.
        한도를 코드에 박아넣지 않고 화면에서 읽어오면, 케덕이 한도를 바꿔도 따라간다. */
+    // 실제 편집 화면에서 확인된 id (진단 리포트 기준):
+    //   char-persona                        등장인물 설명
+    //   dedicated-world-scenario-content    세계관
+    //   user-desc                           사용자에게 표시될 소개글 (HTML 들어가는 칸)
+    //   details.first_mes.N.title/.secrets/.writing_guide/.persona_guide   에피소드 계열
+    // isHtml=true 인 칸은 HTML 덩어리라서 텍스트 규칙을 적용하면 오탐만 쏟아진다.
+    // 그런 칸은 개수만 세고 6번 HTML 점검으로 넘긴다.
     const ID_LABELS = [
-        [/\.title$/i, '에피소드 제목', true],
-        [/\.secrets$/i, '비밀', false],
-        [/\.writing_guide$/i, '문체 가이드', false],
-        [/\.persona_guide$/i, '페르소나 가이드', false],
-        [/first_mes\.\d+$/i, '에피소드 내용', true],
-        [/(char_?name|^name$|\.name$)/i, '캐릭터 이름', true],
-        [/(description|profile)/i, '캐릭터 설명', true],
-        [/(world|setting)/i, '세계관', true],
-        [/lore/i, '로어북', false],
-        [/example|sample/i, '예시 대화', false],
-        [/greeting|intro/i, '첫 인사', false]
+        [/^char-persona$/i, '등장인물 설명', true, false],
+        [/^dedicated-world-scenario-content$/i, '세계관', true, false],
+        [/^user-desc$/i, '소개글 (사용자에게 표시)', false, true],
+        [/\.title$/i, '에피소드 제목', true, false],
+        [/\.secrets$/i, '비밀', false, false],
+        [/\.writing_guide$/i, '문체 가이드', false, false],
+        [/\.persona_guide$/i, '페르소나 가이드', false, false],
+        [/first_mes\.\d+$/i, '에피소드 내용', true, false],
+        [/^char-name$|^name$|char_?name/i, '캐릭터 이름', true, false],
+        [/lore/i, '로어북', false, false],
+        [/example|sample/i, '예시 대화', false, false],
+        [/greeting|intro/i, '첫 인사', false, false],
+        [/(world|scenario|setting)/i, '세계관', true, false],
+        [/(description|persona|profile)/i, '등장인물 설명', true, false]
     ];
 
     const PLACEHOLDER_LABELS = [
-        [/에피소드 내용/, '에피소드 내용', true],
-        [/비밀/, '비밀', false],
-        [/문체/, '문체 가이드', false],
-        [/페르소나/, '페르소나 가이드', false],
-        [/제목/, '에피소드 제목', true],
-        [/세계관/, '세계관', true],
-        [/설명/, '캐릭터 설명', true],
-        [/이름/, '캐릭터 이름', true],
-        [/로어/, '로어북', false],
-        [/예시/, '예시 대화', false]
+        [/등장인물/, '등장인물 설명', true, false],
+        [/에피소드 내용/, '에피소드 내용', true, false],
+        [/세계관/, '세계관', true, false],
+        [/소개글/, '소개글 (사용자에게 표시)', false, true],
+        [/비밀/, '비밀', false, false],
+        [/문체/, '문체 가이드', false, false],
+        [/페르소나/, '페르소나 가이드', false, false],
+        [/시뮬레이터 제목|캐릭터 이름|이름을 입력/, '작품 제목', true, false],
+        [/제목/, '제목', true, false],
+        [/로어/, '로어북', false, false],
+        [/예시/, '예시 대화', false, false],
+        [/설명/, '설명', true, false]
     ];
 
     function labelFor(el) {
         const id = el.id || '';
-        for (const [re, name, required] of ID_LABELS) {
-            if (re.test(id)) return { name, required };
+        for (const [re, name, required, isHtml] of ID_LABELS) {
+            if (id && re.test(id)) return { name, required, isHtml: !!isHtml };
+        }
+        const ph = el.getAttribute('placeholder') || '';
+        for (const [re, name, required, isHtml] of PLACEHOLDER_LABELS) {
+            if (ph && re.test(ph)) return { name, required, isHtml: !!isHtml };
         }
         if (id) {
             const lb = document.querySelector('label[for="' + CSS.escape(id) + '"]');
-            if (lb && lb.textContent.trim()) return { name: lb.textContent.trim().slice(0, 20), required: false };
+            if (lb && lb.textContent.trim()) {
+                return { name: lb.textContent.trim().slice(0, 20), required: false, isHtml: false };
+            }
         }
-        const ph = el.getAttribute('placeholder') || '';
-        for (const [re, name, required] of PLACEHOLDER_LABELS) {
-            if (re.test(ph)) return { name, required };
-        }
-        return { name: (ph || '입력칸').slice(0, 20), required: false };
+        return { name: (ph || '입력칸').slice(0, 20), required: false, isHtml: false };
+    }
+
+    // HTML 인지 실제 내용으로도 한 번 더 본다 (id/placeholder 가 바뀌어도 걸리게)
+    function looksHtml(v) {
+        return /<\w+[^>]*>/.test(v) && (v.match(/<\w+/g) || []).length >= 3;
     }
 
     // 화면에 표시된 "N / M" 카운터에서 한도를 읽는다
@@ -168,14 +191,25 @@
         const out = [];
         const seen = new Set();
         document.querySelectorAll('textarea, input[type="text"], input:not([type])').forEach(el => {
-            if (el.closest('#cdg-panel, #cdp-panel, #cdn-panel, #cdm-panel, #cd-dock')) return;
-            if (el.type === 'file' || el.type === 'checkbox') return;
+            // 다른 스크립트들의 입력칸이 섞여 들어오지 않게 전부 제외
+            if (el.closest('#cdg-panel, #cdp-panel, #cdn-panel, #cdm-panel, #cds-panel, #cda-panel, #cdc-panel, #cdz-panel, #cd-dock')) return;
+            if (el.type === 'file' || el.type === 'checkbox' || el.type === 'hidden') return;
+
             const value = el.value || '';
             const meta = labelFor(el);
+            const limit = limitFor(el);
+
+            // id도 placeholder도 없고 한도 표시도 없는 칸은 케덕의 내부 입력일 가능성이 높다 (노이즈)
+            if (!el.id && !el.getAttribute('placeholder') && !limit) return;
+
             const key = meta.name + '|' + (el.id || '') + '|' + value.slice(0, 20);
             if (seen.has(key)) return;
             seen.add(key);
-            out.push({ el, id: el.id || '', name: meta.name, required: meta.required, value, limit: limitFor(el) });
+
+            out.push({
+                el, id: el.id || '', name: meta.name, required: meta.required,
+                value, limit, isHtml: meta.isHtml || looksHtml(value)
+            });
         });
         return out;
     }
@@ -211,6 +245,18 @@
         if (!text) {
             if (f.required) add('fatal', '비어 있습니다', '필수 항목입니다. 비워두면 모델이 참고할 근거가 없습니다.');
             else add('tip', '비어 있습니다', '선택 항목이지만 채우면 결과가 안정됩니다.');
+            return issues;
+        }
+
+        // HTML 덩어리인 칸(소개글 등)에 문체·오타 규칙을 돌리면 태그 때문에 오탐만 나온다.
+        // 분량만 확인하고 HTML 점검으로 넘긴다.
+        if (f.isHtml) {
+            if (f.limit && v.length > f.limit) {
+                add('fatal', `한도 초과 ${v.length.toLocaleString()} / ${f.limit.toLocaleString()}`, '저장 시 잘립니다.');
+            }
+            add('tip', 'HTML이 들어 있는 칸입니다',
+                `태그가 섞여 있어 여기서는 문체·오타를 보지 않습니다. 현재 ${v.length.toLocaleString()}자. ` +
+                '케덕에서 깨지는 태그·CSS가 있는지는 6번 HTML 점검(🧱)에서 이 내용을 붙여넣어 확인하세요.');
             return issues;
         }
 
@@ -304,7 +350,7 @@
         fields.forEach(f => { if (!byName[f.name] || f.value.length > byName[f.name].value.length) byName[f.name] = f; });
 
         const guide = byName['문체 가이드'];
-        const desc = byName['캐릭터 설명'];
+        const desc = byName['등장인물 설명'];
         const epi = byName['에피소드 내용'];
         const persona = byName['페르소나 가이드'];
 
@@ -321,8 +367,9 @@
             add('tip', '페르소나 가이드가 비어 있습니다', '플레이어 페르소나 자동 생성 품질이 떨어집니다. 300자 안에서 방향만 잡아줘도 좋습니다.');
         }
 
-        // 상태창/스탯을 언급했는데 위젯이 "없음"인 경우
-        const allText = fields.map(f => f.value).join('\n');
+        // 상태창/스탯을 언급했는데 위젯이 "없음"인 경우.
+        // 위젯 선택값은 [data-slot="select-value"] 로 노출된다 (확인된 값 예: "🗡️에고소드", "없음")
+        const allText = fields.filter(f => !f.isHtml).map(f => f.value).join('\n');
         if (/(상태창|호감도|스탯|게이지|수치|레벨|LV\.?)/i.test(allText)) {
             const widget = Array.from(document.querySelectorAll('[data-slot="select-value"], [role="combobox"]'))
                 .map(e => (e.textContent || '').trim()).join(' ');
@@ -341,7 +388,8 @@
     }
 
     /* ===================== 진행도 ===================== */
-    const CORE = ['캐릭터 이름', '캐릭터 설명', '세계관', '에피소드 제목', '에피소드 내용'];
+    // 실제 편집 화면의 필수 항목 기준
+    const CORE = ['작품 제목', '등장인물 설명', '세계관', '에피소드 제목', '에피소드 내용'];
 
     function progress(fields) {
         const filled = CORE.filter(name => fields.some(f => f.name === name && f.value.trim().length > 0));
@@ -358,7 +406,7 @@
     /* ===================== 스타일 ===================== */
     GM_addStyle(`
         #cdg-panel {
-            display:none; position:fixed; top:0; right:0; bottom:0; width:480px; max-width:98vw;
+            display:none; position:fixed; top:0; right:40px; bottom:0; width:480px; max-width:98vw;
             background:#0e1013; color:#e6e8ec; z-index:2147481100; box-sizing:border-box;
             border-left:1px solid #23262c; box-shadow:-10px 0 34px rgba(0,0,0,.7);
             flex-direction:column; font-size:13px;
@@ -440,7 +488,7 @@
 
     function render() {
         const body = panel.querySelector('#cdg-body');
-        const fields = collectFields().filter(f => f.limit > 0 || /^details\./.test(f.id) || f.value.trim().length > 0);
+        const fields = collectFields();
 
         if (!isEditPage(fields) || fields.length === 0) {
             body.innerHTML = `

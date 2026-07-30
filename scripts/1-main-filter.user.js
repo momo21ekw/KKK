@@ -123,15 +123,18 @@
         }
     }, 1500);
 
-    // 패널이 열리면 독을 패널 왼쪽으로 밀어서 버튼이 패널에 겹치지 않게 한다.
-    function cdDockOffset(px) {
-        cdDock().style.right = (px || 0) + 'px';
+    // 독은 항상 오른쪽 끝에 고정한다. 패널들이 right:40px 로 비켜 앉아 있어서 겹치지 않는다.
+    // 예전에는 패널을 열 때 독을 패널 폭만큼 밀었는데, 되돌리지 못하는 경로가 있어서
+    // 메인 화면에서 독이 right:400px 인 채로 화면 중앙에 떠 있는 사고가 났다. (진단 리포트로 확인)
+    // 인자는 받기만 하고 무시한다 — 잘못 남은 위치도 이 함수가 호출될 때 원복된다.
+    function cdDockOffset() {
+        cdDock().style.right = '0px';
     }
 
     /* ===================== 스타일 ===================== */
     GM_addStyle(`
         #cdm-panel {
-            display:none; position:fixed; top:0; right:0; bottom:0; width:400px; max-width:94vw;
+            display:none; position:fixed; top:0; right:40px; bottom:0; width:400px; max-width:94vw;
             background:#111115; color:#eee; z-index:2147482000; box-sizing:border-box;
             border-left:1px solid #2a2a35; box-shadow:-10px 0 40px rgba(0,0,0,.7);
             overflow-y:auto; padding:20px; font-size:13px;
@@ -243,7 +246,7 @@
                 <input type="checkbox" id="cdm-hdrag" ${cfg.hDrag ? 'checked' : ''}>
                 <label for="cdm-hdrag">잡아 끌어서 밀기 (손 떼면 미끄러짐)</label>
             </div>
-            <span class="cdm-help">메인의 가로로 늘어선 캐릭터 줄에 적용됩니다. 휠은 <b>끝에 닿으면</b> 원래대로 페이지 세로 스크롤로 넘어가고, 끌기는 <b>6px 이상 움직였을 때만</b> 드래그로 보기 때문에 카드 클릭을 방해하지 않습니다.</span>
+            <span class="cdm-help">메인의 가로 캐릭터 줄(Swiper 캐러셀)과 채팅방 안의 넘치는 표에 적용됩니다. 휠은 <b>끝에 닿으면</b> 원래대로 페이지 세로 스크롤로 넘어가고, 끌기는 <b>6px 이상 움직였을 때만</b> 드래그로 보기 때문에 카드 클릭을 방해하지 않습니다.</span>
 
             <div class="cdm-sec">케덕 숨김/차단 목록 가져오기</div>
             <div class="cdm-row">
@@ -574,20 +577,28 @@
         setTimeout(() => t.remove(), 2000);
     }
 
-    /* ===================== 가로 목록 스크롤 =====================
-       케덕 메인은 섹션마다 캐릭터가 가로로 늘어서 있는데, 기본 상태로는
-       휠을 굴려도 세로만 움직여서 좌우로 넘기기가 불편하다.
-       휠을 가로 이동으로 바꿔주고, 마우스로 잡아 끌어서 밀 수 있게 한다.
-       둘 다 감속을 넣어서 뚝뚝 끊기지 않게 만든다. */
-    const hs = { row: null, target: 0, raf: 0 };
+    /* ===================== 가로 목록 넘기기 =====================
+       진단으로 확인된 실제 구조:
+         section.mb-8 > div.group/swiper.relative > div.swiper(overflow-x:hidden)
+                                                    > div.swiper-wrapper (transform 으로 이동)
+       즉 케덕 메인의 캐릭터 줄은 Swiper 캐러셀이다. overflow 가 hidden 이라
+       scrollLeft 를 아무리 바꿔도 1px도 움직이지 않는다. 이전 버전이 아무 반응이 없던 이유다.
 
-    function scrollableRow(node) {
+       그래서 두 종류를 나눠서 다룬다.
+         swiper : Swiper 인스턴스(el.swiper)의 translate 를 직접 움직인다.
+                  인스턴스에 못 붙으면 좌우 화살표 버튼을 눌러 대체한다.
+         scroll : 진짜 overflow 스크롤(채팅방 안의 표 등)은 scrollLeft 로 움직인다. */
+    const glide = { el: null, kind: null, target: 0, raf: 0 };
+
+    function findTrack(node) {
         let el = node;
-        for (let i = 0; i < 7 && el && el !== document.body; i++) {
-            if (el.nodeType === 1 && !el.closest('#cdm-panel, #cd-dock')) {
+        for (let i = 0; i < 9 && el && el !== document.body; i++) {
+            if (el.nodeType === 1) {
+                if (el.closest('#cdm-panel, #cd-dock')) return null;
+                if (el.classList && el.classList.contains('swiper')) return { kind: 'swiper', el };
                 if (el.scrollWidth - el.clientWidth > 24) {
                     const ox = getComputedStyle(el).overflowX;
-                    if (ox === 'auto' || ox === 'scroll') return el;
+                    if (ox === 'auto' || ox === 'scroll') return { kind: 'scroll', el };
                 }
             }
             el = el.parentElement;
@@ -595,19 +606,89 @@
         return null;
     }
 
-    function glideTo(row, target) {
-        const max = row.scrollWidth - row.clientWidth;
-        hs.row = row;
-        hs.target = Math.max(0, Math.min(max, target));
-        if (hs.raf) return;
+    // swiper 의 translate 는 0(맨 앞)에서 음수(끝)로 간다.
+    function bounds(t) {
+        if (t.kind === 'swiper') {
+            const sw = t.el.swiper;
+            if (!sw) return null;
+            try { return { lo: sw.maxTranslate(), hi: sw.minTranslate() }; } catch (e) { return null; }
+        }
+        return { lo: 0, hi: t.el.scrollWidth - t.el.clientWidth };
+    }
+
+    function posOf(t) {
+        if (t.kind === 'swiper') {
+            const sw = t.el.swiper;
+            return sw ? sw.translate : 0;
+        }
+        return t.el.scrollLeft;
+    }
+
+    function moveTo(t, v) {
+        if (t.kind === 'swiper') {
+            const sw = t.el.swiper;
+            if (!sw) return;
+            try { sw.setTransition(0); sw.setTranslate(v); } catch (e) { /* 버전차 무시 */ }
+            return;
+        }
+        t.el.scrollLeft = v;
+    }
+
+    function clampPos(t, v) {
+        const b = bounds(t);
+        if (!b) return v;
+        return Math.max(b.lo, Math.min(b.hi, v));
+    }
+
+    // delta > 0 이면 다음(오른쪽)으로. swiper 는 translate 가 줄고, scroll 은 scrollLeft 가 는다.
+    function signOf(t) { return t.kind === 'swiper' ? -1 : 1; }
+
+    function glideTo(t, target) {
+        glide.el = t.el;
+        glide.kind = t.kind;
+        glide.target = clampPos(t, target);
+        if (glide.raf) return;
+
         const step = () => {
-            if (!hs.row || !document.body.contains(hs.row)) { hs.raf = 0; return; }
-            const d = hs.target - hs.row.scrollLeft;
-            if (Math.abs(d) < 0.6) { hs.row.scrollLeft = hs.target; hs.raf = 0; return; }
-            hs.row.scrollLeft += d * 0.22;      // 남은 거리의 일부만 이동 → 자연스러운 감속
-            hs.raf = requestAnimationFrame(step);
+            const cur = { kind: glide.kind, el: glide.el };
+            if (!glide.el || !document.body.contains(glide.el)) { glide.raf = 0; return; }
+            const now = posOf(cur);
+            const d = glide.target - now;
+            if (Math.abs(d) < 0.6) {
+                moveTo(cur, glide.target);
+                glide.raf = 0;
+                // Swiper 내부 상태(활성 슬라이드, 화살표 활성화)를 맞춰준다
+                if (cur.kind === 'swiper' && cur.el.swiper) {
+                    const sw = cur.el.swiper;
+                    try {
+                        if (sw.updateProgress) sw.updateProgress();
+                        if (sw.updateActiveIndex) sw.updateActiveIndex();
+                        if (sw.updateSlidesClasses) sw.updateSlidesClasses();
+                    } catch (e) { /* 무시 */ }
+                }
+                return;
+            }
+            moveTo(cur, now + d * 0.22);     // 남은 거리의 일부만 → 자연스러운 감속
+            glide.raf = requestAnimationFrame(step);
         };
-        hs.raf = requestAnimationFrame(step);
+        glide.raf = requestAnimationFrame(step);
+    }
+
+    function atEdge(t, delta) {
+        const cur = posOf(t);
+        return Math.abs(clampPos(t, cur + signOf(t) * delta) - cur) < 0.5;
+    }
+
+    // Swiper 인스턴스에 손이 닿지 않을 때(브라우저에 따라 expando 접근이 막힘)의 대체 경로
+    function clickArrow(swiperEl, next) {
+        const scope = swiperEl.parentElement || swiperEl;
+        const sel = next
+            ? '.swiper-button-next, [aria-label*="next" i], [aria-label*="다음"]'
+            : '.swiper-button-prev, [aria-label*="prev" i], [aria-label*="이전"]';
+        const b = scope.querySelector(sel);
+        if (!b || b.classList.contains('swiper-button-disabled') || b.disabled) return false;
+        b.click();
+        return true;
     }
 
     let suppressClickUntil = 0;
@@ -616,44 +697,54 @@
     function setupHScroll() {
         document.addEventListener('wheel', (e) => {
             if (!cfg.hWheel) return;
-            if (e.ctrlKey || e.altKey) return;                       // 확대/브라우저 제스처는 건드리지 않음
-            if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;     // 이미 가로 휠이면 그대로 둔다
-            const row = scrollableRow(e.target);
-            if (!row) return;
+            if (e.ctrlKey || e.altKey) return;                    // 브라우저 확대 제스처는 건드리지 않음
+            if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;  // 이미 가로 휠이면 그대로 둔다
+            const t = findTrack(e.target);
+            if (!t) return;
 
-            const max = row.scrollWidth - row.clientWidth;
-            const base = (hs.row === row && hs.raf) ? hs.target : row.scrollLeft;
-            const next = base + e.deltaY * 1.7;
-            // 이미 끝에 닿았으면 페이지 세로 스크롤을 막지 않는다
-            if ((next <= 0 && row.scrollLeft <= 0) || (next >= max && row.scrollLeft >= max)) return;
+            if (t.kind === 'swiper' && !t.el.swiper) {
+                if (clickArrow(t.el, e.deltaY > 0)) e.preventDefault();
+                return;
+            }
 
+            const delta = e.deltaY * 1.7;
+            if (atEdge(t, delta)) return;   // 끝에 닿았으면 페이지 세로 스크롤에 양보한다
             e.preventDefault();
-            glideTo(row, next);
+
+            const base = (glide.el === t.el && glide.raf) ? glide.target : posOf(t);
+            glideTo(t, base + signOf(t) * delta);
         }, { passive: false });
 
         document.addEventListener('mousedown', (e) => {
             if (!cfg.hDrag || e.button !== 0) return;
-            const row = scrollableRow(e.target);
-            if (!row) return;
-            drag = { row, sx: e.clientX, sl: row.scrollLeft, moved: false, last: e.clientX, v: 0, t: performance.now() };
+            const t = findTrack(e.target);
+            if (!t) return;
+            if (t.kind === 'swiper') {
+                const sw = t.el.swiper;
+                if (!sw) return;
+                if (sw.allowTouchMove) return;   // 케덕이 이미 드래그를 지원하면 끼어들지 않는다
+            }
+            drag = { t, sx: e.clientX, base: posOf(t), moved: false, last: e.clientX, v: 0, tm: performance.now() };
         });
 
         document.addEventListener('mousemove', (e) => {
             if (!drag) return;
             const dx = e.clientX - drag.sx;
-            if (!drag.moved && Math.abs(dx) < 6) return;   // 6px 넘게 움직여야 드래그로 인정 (카드 클릭 보호)
+            if (!drag.moved && Math.abs(dx) < 6) return;   // 6px 넘게 움직여야 드래그 (카드 클릭 보호)
             if (!drag.moved) {
                 drag.moved = true;
                 document.body.style.userSelect = 'none';
-                drag.row.style.cursor = 'grabbing';
-                if (hs.raf) { cancelAnimationFrame(hs.raf); hs.raf = 0; }
+                drag.t.el.style.cursor = 'grabbing';
+                if (glide.raf) { cancelAnimationFrame(glide.raf); glide.raf = 0; }
             }
-            drag.row.scrollLeft = drag.sl - dx;
+            // 오른쪽으로 끌면 앞쪽 항목이 보여야 한다 → swiper 는 translate 증가, scroll 은 감소
+            const want = drag.t.kind === 'swiper' ? drag.base + dx : drag.base - dx;
+            moveTo(drag.t, clampPos(drag.t, want));
+
             const now = performance.now();
-            const dt = Math.max(1, now - drag.t);
-            drag.v = (e.clientX - drag.last) / dt;
+            drag.v = (e.clientX - drag.last) / Math.max(1, now - drag.tm);
             drag.last = e.clientX;
-            drag.t = now;
+            drag.tm = now;
             e.preventDefault();
         });
 
@@ -662,13 +753,13 @@
             const d = drag;
             drag = null;
             document.body.style.userSelect = '';
-            d.row.style.cursor = '';
+            d.t.el.style.cursor = '';
             if (!d.moved) return;
-            suppressClickUntil = Date.now() + 260;             // 밀고 나서 카드가 열리지 않게
-            glideTo(d.row, d.row.scrollLeft - d.v * 240);      // 손을 뗀 속도만큼 더 미끄러짐
+            suppressClickUntil = Date.now() + 260;   // 밀고 나서 카드가 열리지 않게
+            const sign = d.t.kind === 'swiper' ? 1 : -1;
+            glideTo(d.t, posOf(d.t) + sign * d.v * 240);   // 손 뗀 속도만큼 더 미끄러짐
         });
 
-        // 드래그 직후의 클릭만 삼킨다
         document.addEventListener('click', (e) => {
             if (Date.now() < suppressClickUntil) {
                 e.preventDefault();

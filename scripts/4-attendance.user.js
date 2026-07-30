@@ -110,13 +110,17 @@
         }
     }, 1500);
 
-    function cdDockOffset(px) {
-        cdDock().style.right = (px || 0) + 'px';
+    // 독은 항상 오른쪽 끝에 고정한다. 패널들이 right:40px 로 비켜 앉아 있어서 겹치지 않는다.
+    // 예전에는 패널을 열 때 독을 패널 폭만큼 밀었는데, 되돌리지 못하는 경로가 있어서
+    // 메인 화면에서 독이 right:400px 인 채로 화면 중앙에 떠 있는 사고가 났다. (진단 리포트로 확인)
+    // 인자는 받기만 하고 무시한다 — 잘못 남은 위치도 이 함수가 호출될 때 원복된다.
+    function cdDockOffset() {
+        cdDock().style.right = '0px';
     }
 
     GM_addStyle(`
         #cda-panel {
-            display:none; position:fixed; top:0; right:0; bottom:0; width:340px; max-width:94vw;
+            display:none; position:fixed; top:0; right:40px; bottom:0; width:340px; max-width:94vw;
             background:#101410; color:#e6ece6; z-index:2147481400; box-sizing:border-box; padding:18px;
             border-left:1px solid #24301f; box-shadow:-10px 0 34px rgba(0,0,0,.65); overflow-y:auto; font-size:13px;
         }
