@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         케덕 5. 모델별 응답 글자수 통계
+// @name         케덕 5. 글자수 · 모델 기록
 // @namespace    caveduck-manager
-// @version      1.0
-// @description  어떤 모델로 받은 응답인지, 글자수가 몇 자인지, 그 모델 평균·전체 평균보다 몇 % 늘었/줄었는지를 응답이 끝나는 즉시 보여줍니다. 수정 화면에 들어가지 않아도 됩니다.
+// @version      2.0
+// @description  캐릭터가 보낸 메시지와 내가 쓴 메시지의 글자수를 각각 세고, 평균 대비 몇 % 늘었/줄었는지 보여줍니다. 메시지에 마우스를 올리면 그 메시지의 글자수가 바로 뜹니다. 어떤 모델로 받았는지도 함께 기록합니다.
 // @match        *://caveduck.io/*
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -13,13 +13,15 @@
 (function () {
     'use strict';
 
-    const LOG_KEY = 'cds_log';   // [{ts, model, chars, room}]
+    const LOG_KEY = 'cds_log';      // [{ts, room, model, chars, role}] - 관찰한 순간에만 모델을 알 수 있으므로 별도 기록
+    const ROOM_KEY = 'cds_rooms';   // { roomId: {name, model, charCount, charTotal, charMax, charMin, meCount, meTotal, ts} }
     const CFG_KEY = 'cds_cfg';
 
     let log = GM_getValue(LOG_KEY, []);
-    let cfg = { hud: true, ...GM_getValue(CFG_KEY, {}) };
+    let rooms = GM_getValue(ROOM_KEY, {});
+    let cfg = { hud: true, hover: true, ...GM_getValue(CFG_KEY, {}) };
 
-    const MAX_LOG = 600;
+    const MAX_LOG = 800;
 
     function isChatRoom() { return /\/talk\//.test(location.pathname); }
     function roomId() {
@@ -28,52 +30,115 @@
     }
 
     /* ===================== 공용 런처 독 ===================== */
-    function getDock() {
+    const CD_SLOT = 5;
+
+    function cdDock() {
         let dock = document.getElementById('cd-dock');
         if (dock) return dock;
         dock = document.createElement('div');
         dock.id = 'cd-dock';
-        let top = 30;
-        try { const s = JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); if (s) top = s.top; } catch (e) {}
-        dock.style.cssText = `position:fixed; right:0; top:${top}%; z-index:2147483000;
-            display:flex; flex-direction:column; gap:4px; align-items:flex-end; padding:4px 0;`;
+        let top = 28;
+        try { const s = JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); if (s && s.top) top = s.top; } catch (e) {}
+        dock.style.cssText = 'position:fixed; right:0; top:' + top + '%; z-index:2147483600;' +
+            'display:flex; flex-direction:column; gap:3px; align-items:flex-end; padding:3px 0; transition:right .18s, opacity .18s;';
         document.body.appendChild(dock);
+        cdDragSetup(dock);
+        cdOverlapWatch(dock);
         return dock;
     }
-    function addLauncher(label, title, color, onClick) {
+
+    function cdDragSetup(dock) {
+        const grip = document.createElement('div');
+        grip.textContent = '⠿';
+        grip.title = '드래그해서 위치 옮기기';
+        grip.dataset.slot = '0';
+        grip.style.cssText = 'width:18px; height:15px; line-height:15px; text-align:center; color:#999;' +
+            'cursor:grab; font-size:11px; background:rgba(0,0,0,.55); border-radius:4px 0 0 4px; user-select:none;';
+        dock.appendChild(grip);
+        let on = false, sy = 0, st = 0;
+        grip.addEventListener('mousedown', (e) => {
+            on = true; sy = e.clientY; st = dock.getBoundingClientRect().top;
+            e.preventDefault(); e.stopPropagation();
+        });
+        document.addEventListener('mousemove', (e) => {
+            if (!on) return;
+            const p = Math.max(1, Math.min(90, ((st + e.clientY - sy) / window.innerHeight) * 100));
+            dock.style.top = p + '%';
+        });
+        document.addEventListener('mouseup', () => {
+            if (!on) return;
+            on = false;
+            try { localStorage.setItem('cd_dock_pos', JSON.stringify({ top: parseFloat(dock.style.top) })); } catch (e) {}
+        });
+    }
+
+    // 케덕은 닫힌 모달도 DOM에 남겨두므로 존재 여부로 판단하면 독이 영구히 숨는다.
+    function cdOverlapWatch(dock) {
+        setInterval(() => {
+            const r = dock.getBoundingClientRect();
+            let hide = false;
+            document.querySelectorAll('[role="dialog"], [role="menu"], [aria-modal="true"]').forEach(m => {
+                if (hide) return;
+                if (m.id && m.id.indexOf('cd') === 0) return;
+                if (m.closest('#cd-dock')) return;
+                const state = m.getAttribute('data-state');
+                if (state && state !== 'open') return;
+                const mr = m.getBoundingClientRect();
+                if (mr.width < 24 || mr.height < 24) return;
+                if (mr.right > r.left && mr.left < r.right && mr.bottom > r.top && mr.top < r.bottom) hide = true;
+            });
+            dock.style.opacity = hide ? '0' : '1';
+            dock.style.pointerEvents = hide ? 'none' : 'auto';
+        }, 500);
+    }
+
+    function cdAddLauncher(slot, label, title, color, onClick) {
+        const dock = cdDock();
         const b = document.createElement('button');
         b.type = 'button'; b.textContent = label; b.title = title;
-        b.style.cssText = `width:34px; height:34px; border:none; border-radius:10px 0 0 10px; cursor:pointer;
-            background:${color}; color:#111; font-size:15px; line-height:1; box-shadow:-2px 2px 8px rgba(0,0,0,.5);`;
+        b.dataset.slot = String(slot);
+        b.style.cssText = 'width:32px; height:32px; border:none; border-radius:9px 0 0 9px; cursor:pointer;' +
+            'background:' + color + '; color:#111; font-size:14px; line-height:1; flex:0 0 auto; position:relative;' +
+            'box-shadow:-2px 2px 7px rgba(0,0,0,.5);';
         b.addEventListener('click', e => { e.stopPropagation(); onClick(); });
-        getDock().appendChild(b);
+        dock.appendChild(b);
+        Array.from(dock.children)
+            .sort((x, y) => (+x.dataset.slot || 99) - (+y.dataset.slot || 99))
+            .forEach(el => dock.appendChild(el));
         return b;
+    }
+
+    function cdDockOffset(px) {
+        cdDock().style.right = (px || 0) + 'px';
     }
 
     GM_addStyle(`
         #cds-panel {
-            display:none; position:fixed; top:0; right:0; bottom:0; width:400px; max-width:96vw;
+            display:none; position:fixed; top:0; right:0; bottom:0; width:420px; max-width:96vw;
             background:#0f1116; color:#e6e9ef; z-index:2147481300; box-sizing:border-box; padding:18px;
             border-left:1px solid #232833; box-shadow:-10px 0 34px rgba(0,0,0,.65); overflow-y:auto; font-size:13px;
         }
-        #cds-panel h3 { margin:0 0 14px; font-size:15px; color:#fff; border-left:4px solid #ff9f43; padding-left:10px; }
+        #cds-panel h3 { margin:0 0 6px; font-size:15px; color:#fff; border-left:4px solid #ff9f43; padding-left:10px; }
         .cds-card { background:#151922; border:1px solid #242b38; border-radius:9px; padding:14px; margin-bottom:11px; }
-        .cds-model { font-size:12px; color:#ff9f43; font-weight:bold; letter-spacing:.2px; }
-        .cds-score { font-size:36px; font-weight:800; font-family:monospace; line-height:1; margin-top:6px; }
-        .cds-score small { font-size:12px; color:#7d8798; font-weight:normal; font-family:inherit; }
+        .cds-cap { font-size:11.5px; color:#ff9f43; font-weight:bold; letter-spacing:.2px; margin-bottom:8px; }
+        .cds-big { font-size:30px; font-weight:800; font-family:monospace; line-height:1; }
+        .cds-big small { font-size:12px; color:#7d8798; font-weight:400; font-family:inherit; }
         .cds-up { color:#4ade80; } .cds-flat { color:#ffd93d; } .cds-down { color:#ff6b6b; }
-        .cds-line { font-size:12px; color:#9aa5b6; margin-top:8px; line-height:1.75; }
-        .cds-line b { color:#fff; font-family:monospace; }
+        .cds-kv { display:flex; justify-content:space-between; font-size:12px; padding:5px 0;
+            border-bottom:1px solid #1b2029; color:#9aa5b6; }
+        .cds-kv:last-child { border-bottom:none; }
+        .cds-kv b { color:#eef2f8; font-family:monospace; font-weight:600; }
 
-        .cds-chart { position:relative; display:flex; align-items:flex-end; gap:2px; height:110px;
-            background:#0b0d12; border:1px solid #1e242f; border-radius:8px; padding:8px; margin-top:12px; overflow:hidden; }
+        .cds-chart { position:relative; display:flex; align-items:flex-end; gap:2px; height:100px;
+            background:#0b0d12; border:1px solid #1e242f; border-radius:8px; padding:8px; overflow:hidden; }
         .cds-bar { flex:1 1 auto; min-width:2px; border-radius:2px 2px 0 0; background:#4ade80; }
         .cds-bar.mid { background:#ffd93d; } .cds-bar.low { background:#ff6b6b; }
-        .cds-avgline { position:absolute; left:8px; right:8px; border-top:1px dashed #ff9f43; }
-        .cds-axis { display:flex; justify-content:space-between; font-size:10px; color:#5d6675; margin-top:4px; }
+        .cds-bar.me { background:#5b8def; }
+        .cds-avg { position:absolute; left:8px; right:8px; border-top:1px dashed #ff9f43; }
+        .cds-axis { display:flex; justify-content:space-between; font-size:10px; color:#5d6675; margin-top:5px; }
 
-        .cds-tbl { width:100%; border-collapse:collapse; font-size:11.5px; margin-top:10px; }
-        .cds-tbl th { text-align:left; color:#7d8798; font-weight:normal; padding:5px 3px; border-bottom:1px solid #232833; }
+        .cds-tbl { width:100%; border-collapse:collapse; font-size:11.5px; }
+        .cds-tbl th { text-align:left; color:#7d8798; font-weight:400; padding:5px 3px; border-bottom:1px solid #232833; }
         .cds-tbl td { padding:6px 3px; border-bottom:1px solid #1a1f28; color:#c8d0dc; }
         .cds-tbl td.n { text-align:right; font-family:monospace; }
         .cds-btn { width:100%; padding:9px; margin-top:8px; border:none; border-radius:7px;
@@ -83,37 +148,74 @@
         .cds-row label { font-size:12px; color:#c8d0dc; cursor:pointer; }
         .cds-note { font-size:11px; color:#6b7382; line-height:1.6; margin-top:10px; }
 
-        /* 채팅 화면에 상주하는 작은 HUD - 응답이 끝나면 바로 글자수가 뜬다 */
+        /* 메시지에 마우스를 올렸을 때 뜨는 글자수 툴팁 */
+        #cds-tip {
+            position:fixed; z-index:2147483500; pointer-events:none; display:none;
+            background:rgba(10,12,16,.96); border:1px solid #2f3a4a; border-radius:8px;
+            padding:7px 11px; font-size:11.5px; line-height:1.6; color:#dbe2ec;
+            box-shadow:0 4px 16px rgba(0,0,0,.6); max-width:280px;
+        }
+        #cds-tip b { font-family:monospace; color:#fff; }
+        #cds-tip .role { font-weight:bold; }
+        #cds-tip .char { color:#ff9f43; } #cds-tip .me { color:#5b8def; }
+
+        /* 채팅 화면 상주 표시 */
         #cds-hud {
-            position:fixed; right:14px; bottom:92px; z-index:2147482900;
+            position:fixed; right:14px; bottom:96px; z-index:2147482900;
             background:rgba(15,17,22,.94); border:1px solid #2b3340; border-radius:10px;
-            padding:8px 12px; font-size:11.5px; color:#c8d0dc; line-height:1.6;
-            box-shadow:0 4px 16px rgba(0,0,0,.5); cursor:pointer; max-width:230px;
+            padding:8px 12px; font-size:11.5px; color:#c8d0dc; line-height:1.65;
+            box-shadow:0 4px 16px rgba(0,0,0,.5); cursor:pointer; max-width:210px;
         }
         #cds-hud b { font-family:monospace; color:#fff; }
         #cds-hud .m { color:#ff9f43; font-weight:bold; }
     `);
 
-    /* ===================== 모델 이름 감지 =====================
-       채팅 입력창 근처의 모델 선택 버튼 텍스트를 읽는다. (예: "DeepSeek V4 Pro") */
-    const MODEL_RE = /(claude|gpt|gemini|deepseek|opus|sonnet|haiku|grok|llama|qwen|mistral|command|nova|kimi|glm|ernie|o[134]\b)/i;
+    /* ===================== 메시지 인식 =====================
+       케덕은 메시지 본문을 contain:paint 컨테이너 안에 넣고, 지문/대사를 각각
+         지문: <span style="color: var(--color-desc-message)">
+         대사: <span style="color: var(--color-char-message)">
+       로 칠한다. 이 CSS 변수 이름이 곧 화자 구분이므로, 클래스명 대신 이걸 쓴다. */
+    const MSG_SEL = 'div[class*="contain:paint"]';
 
-    function detectModel() {
-        const input = findInput();
-        const scope = input ? (input.closest('form') || input.parentElement?.parentElement?.parentElement) : null;
-        const pool = scope ? scope.querySelectorAll('button, [role="button"], span') : document.querySelectorAll('button, [role="button"]');
+    function classify(el) {
+        const html = el.innerHTML || '';
+        if (/--color-(char|desc)-message/.test(html)) return 'char';
+        const m = html.match(/--color-([a-z]+)-message/);
+        if (m) {
+            if (/user|player|my|me/.test(m[1])) return 'me';
+            return 'other';
+        }
+        // CSS 변수가 없는 블록은 내가 쓴 메시지로 본다 (케덕은 내 입력은 꾸미지 않고 그대로 출력)
+        return 'me';
+    }
 
-        for (const el of pool) {
-            const t = (el.innerText || '').trim();
-            if (!t || t.length > 30) continue;
-            if (MODEL_RE.test(t)) return t.replace(/\s+/g, ' ');
-        }
-        // 입력창 주변에서 못 찾으면 화면 전체에서 한 번 더
-        for (const el of document.querySelectorAll('button, [role="button"]')) {
-            const t = (el.innerText || '').trim();
-            if (t && t.length <= 30 && MODEL_RE.test(t)) return t.replace(/\s+/g, ' ');
-        }
-        return '알 수 없음';
+    function scanMessages() {
+        const out = [];
+        document.querySelectorAll(MSG_SEL).forEach(el => {
+            if (el.closest('#cds-panel, #cd-dock, #cdc-panel, #cdn-panel, #cdp-panel, #cda-panel, #cdg-panel')) return;
+            const text = (el.innerText || '').replace(/\u200b/g, '');
+            const chars = text.length;
+            if (chars < 1) return;
+            out.push({ el, role: classify(el), chars, bare: text.replace(/\s/g, '').length });
+        });
+        return out;
+    }
+
+    /* ===================== 모델 인식 =====================
+       모델 선택창의 각 항목은 img[alt="gemini-2.5-pro"] 형태의 슬러그를 갖고 있고,
+       현재 선택된 항목에는 bg-background-900 shadow-lg 가 붙는다.
+       채팅 화면 입력창 옆에도 같은 슬러그 이미지 + 이름이 노출된다. */
+    const SLUG_RE = /^(gemini|claude|gpt|deepseek|glm|breeze|momo|donald|huey|grok|llama|qwen|mistral)[-.\d]/i;
+    const SLUG_EXACT = /^(breeze|momo|huey|donald|donald-v2|gpt|glm)$/i;
+    const NAME_RE = /\b(gemini|claude|gpt|deepseek|glm|breeze|momo|donald|huey)\b/i;
+
+    function prettySlug(slug) {
+        return String(slug)
+            .replace(/-v(\d)/i, ' $1')
+            .split('-')
+            .map(w => /^\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1))
+            .join(' ')
+            .replace(/\s(\d)\.(\d)/, ' $1.$2');
     }
 
     function findInput() {
@@ -122,149 +224,60 @@
             || document.querySelector('textarea');
     }
 
-    /* ===================== 응답 감지 (DOM만 사용) =====================
-       네트워크를 건드리지 않는다. 대신:
-        - 사용자가 보낸 문장을 기억해두고
-        - 화면 마지막 메시지의 글자수가 늘어나다가 멈추면 그것을 AI 응답 완료로 본다.
-       (사용자 메시지는 처음부터 완성된 길이로 나타나므로 "늘어남"으로 구분된다) */
-    let lastUserText = '';
-    let watch = { el: null, len: 0, still: 0, grew: false };
-    let globalClickBound = false;
+    function isModelSlug(alt) {
+        const a = String(alt || '');
+        return SLUG_RE.test(a) || SLUG_EXACT.test(a);
+    }
 
-    function captureUserSend() {
+    function detectModel() {
+        // 1) 모델 선택창이 열려 있으면 선택된 항목이 가장 정확하다
+        const picked = document.querySelector('button.bg-background-900.shadow-lg img[alt]');
+        if (picked && isModelSlug(picked.getAttribute('alt'))) {
+            const label = picked.closest('button')?.querySelector('.text-left');
+            if (label && label.textContent.trim()) return label.textContent.trim();
+            return prettySlug(picked.getAttribute('alt'));
+        }
+
+        // 2) 입력창 주변의 모델 버튼 (슬러그 이미지 + 이름)
         const input = findInput();
-        if (!input) return;
-
-        // 전송 버튼 클릭 감지는 document 하나에만 건다 (입력창이 다시 만들어져도 중복 등록 방지)
-        if (!globalClickBound) {
-            globalClickBound = true;
-            document.addEventListener('click', (e) => {
-                const b = e.target.closest?.('button');
-                if (!b) return;
-                const cur = findInput();
-                if (cur && cur.value.trim()) lastUserText = cur.value.trim();
-            }, true);
+        const scope = input ? (input.closest('form') || input.parentElement?.parentElement || document) : document;
+        for (const img of scope.querySelectorAll('img[alt]')) {
+            if (!isModelSlug(img.getAttribute('alt'))) continue;
+            const btn = img.closest('button, [role="button"]');
+            const t = btn ? (btn.innerText || '').trim() : '';
+            if (t && t.length <= 30 && NAME_RE.test(t)) return t.replace(/\s+/g, ' ');
+            return prettySlug(img.getAttribute('alt'));
         }
 
-        if (input.dataset.cdsBound === '1') return;
-        input.dataset.cdsBound = '1';
-        input.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' && !e.shiftKey) lastUserText = input.value.trim();
-        });
-        const form = input.closest('form');
-        if (form) form.addEventListener('submit', () => { lastUserText = input.value.trim(); });
-    }
-
-    // 메시지 목록 컨테이너를 추정한다: 텍스트가 긴 자식이 여러 개 붙어 있는 요소.
-    // 이 탐색은 DOM 전체를 훑으므로 매 tick마다 하면 무겁다 → 찾은 요소를 캐시하고
-    // 화면에서 떨어져 나갔거나 20초가 지났을 때만 다시 찾는다.
-    let listCache = { el: null, ts: 0 };
-
-    function findMessageList() {
-        const now = Date.now();
-        if (listCache.el && document.body.contains(listCache.el) && now - listCache.ts < 20000) {
-            return listCache.el;
+        // 3) 화면 전체에서 슬러그 이미지
+        for (const img of document.querySelectorAll('img[alt]')) {
+            if (!isModelSlug(img.getAttribute('alt'))) continue;
+            const btn = img.closest('button, [role="button"]');
+            const t = btn ? (btn.innerText || '').trim() : '';
+            if (t && t.length <= 30 && NAME_RE.test(t)) return t.replace(/\s+/g, ' ');
         }
 
-        let best = null, bestScore = 0;
-        document.querySelectorAll('main div, section div, [class*="chat"] div, [class*="message"] div').forEach(el => {
-            if (el.closest('#cds-panel, #cd-dock, #cdc-panel, #cdn-panel, #cdp-panel, #cda-panel')) return;
-            let n = 0;
-            for (const c of el.children) {
-                if ((c.textContent || '').trim().length > 40) n++;
-            }
-            if (n >= 2 && n > bestScore) { bestScore = n; best = el; }
-        });
-
-        // 위 선택자로 못 찾으면 한 번만 전체를 훑는다
-        if (!best) {
-            document.querySelectorAll('div, main, section, ul').forEach(el => {
-                if (el.closest('#cds-panel, #cd-dock, #cdc-panel, #cdn-panel, #cdp-panel, #cda-panel')) return;
-                let n = 0;
-                for (const c of el.children) {
-                    if ((c.textContent || '').trim().length > 40) n++;
-                }
-                if (n >= 2 && n > bestScore) { bestScore = n; best = el; }
-            });
+        // 4) 텍스트만으로
+        for (const el of document.querySelectorAll('button, [role="button"]')) {
+            const t = (el.innerText || '').trim();
+            if (t && t.length <= 30 && NAME_RE.test(t)) return t.replace(/\s+/g, ' ');
         }
-
-        listCache = { el: best, ts: now };
-        return best;
-    }
-
-    function tick() {
-        if (!isChatRoom()) return;
-        captureUserSend();
-
-        const list = findMessageList();
-        if (!list || !list.lastElementChild) return;
-
-        const el = list.lastElementChild;
-        const text = (el.innerText || '').trim();
-        const len = text.length;
-
-        if (watch.el !== el) {
-            watch = { el, len, still: 0, grew: false };
-            return;
-        }
-
-        if (len > watch.len) {
-            watch.len = len;
-            watch.still = 0;
-            watch.grew = true;      // 스트리밍으로 자라는 중 → AI 응답
-            return;
-        }
-
-        if (!watch.grew) return;    // 처음부터 완성돼 있던 블록(=사용자 메시지)은 무시
-        watch.still++;
-        if (watch.still < 2) return;
-
-        // 안정화됨 → 기록
-        watch.grew = false;
-        if (len < 20) return;
-        if (lastUserText && text.startsWith(lastUserText.slice(0, 30))) return;
-
-        record(detectModel(), len);
-    }
-
-    function record(model, chars) {
-        const last = log[log.length - 1];
-        // 같은 응답을 두 번 세지 않도록 직전 기록과 동일하면 건너뜀
-        if (last && last.chars === chars && Date.now() - last.ts < 8000) return;
-
-        log.push({ ts: Date.now(), model, chars, room: roomId() });
-        if (log.length > MAX_LOG) log = log.slice(-MAX_LOG);
-        GM_setValue(LOG_KEY, log);
-        renderHud();
-        if (panel && panel.style.display === 'block') renderPanel();
+        return '알 수 없음';
     }
 
     /* ===================== 집계 ===================== */
-    const avg = (arr) => arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
+    const avg = (a) => a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0;
 
-    function summary() {
-        const all = log.map(x => x.chars);
-        const overall = avg(all);
-        const byModel = {};
-        log.forEach(x => {
-            const k = x.model || '알 수 없음';
-            (byModel[k] = byModel[k] || []).push(x.chars);
-        });
-        return { overall, byModel, total: log.length };
-    }
-
-    function pct(value, base) {
+    function pct(v, base) {
         if (!base) return null;
-        return Math.round(((value - base) / base) * 100);
+        return Math.round(((v - base) / base) * 100);
     }
-
     function pctText(p) {
         if (p === null) return '-';
-        if (p > 0) return `▲ ${p}% 늘었음`;
-        if (p < 0) return `▼ ${Math.abs(p)}% 줄었음`;
+        if (p > 0) return '▲ ' + p + '% 늘었음';
+        if (p < 0) return '▼ ' + Math.abs(p) + '% 줄었음';
         return '= 평균과 같음';
     }
-
     function pctClass(p) {
         if (p === null) return 'cds-flat';
         if (p >= 5) return 'cds-up';
@@ -272,40 +285,169 @@
         return 'cds-flat';
     }
 
+    // 이 방 통계는 화면 DOM에서 매번 다시 세므로 저장값이 어긋날 일이 없다.
+    function roomStats() {
+        const msgs = scanMessages();
+        const charLens = msgs.filter(m => m.role === 'char').map(m => m.chars);
+        const meLens = msgs.filter(m => m.role === 'me').map(m => m.chars);
+        return {
+            msgs,
+            charLens, meLens,
+            charAvg: avg(charLens), meAvg: avg(meLens),
+            charMax: charLens.length ? Math.max.apply(null, charLens) : 0,
+            charMin: charLens.length ? Math.min.apply(null, charLens) : 0
+        };
+    }
+
+    // 전체 평균(모든 방)은 방별 누적을 저장해서 계산한다
+    function saveRoomAggregate(st, model) {
+        const id = roomId();
+        if (!id || !st.charLens.length) return;
+        rooms[id] = {
+            model: model || (rooms[id] && rooms[id].model) || '',
+            charCount: st.charLens.length,
+            charTotal: st.charLens.reduce((a, b) => a + b, 0),
+            charMax: st.charMax,
+            charMin: st.charMin,
+            meCount: st.meLens.length,
+            meTotal: st.meLens.reduce((a, b) => a + b, 0),
+            ts: Date.now()
+        };
+        GM_setValue(ROOM_KEY, rooms);
+    }
+
+    function globalAvg() {
+        let n = 0, sum = 0, mn = 0, ms = 0;
+        Object.values(rooms).forEach(r => {
+            n += r.charCount || 0; sum += r.charTotal || 0;
+            mn += r.meCount || 0; ms += r.meTotal || 0;
+        });
+        return {
+            charAvg: n ? Math.round(sum / n) : 0, charCount: n,
+            meAvg: mn ? Math.round(ms / mn) : 0, meCount: mn
+        };
+    }
+
+    /* ===================== 새 응답 감지 (모델 기록용) ===================== */
+    const seen = new WeakSet();
+    let watchEl = null, watchLen = 0, still = 0, grew = false;
+
+    function tick() {
+        if (!isChatRoom()) return;
+        const msgs = scanMessages();
+        if (!msgs.length) return;
+
+        const last = msgs[msgs.length - 1];
+        if (last.el !== watchEl) {
+            watchEl = last.el; watchLen = last.chars; still = 0; grew = false;
+            return;
+        }
+        if (last.chars > watchLen) { watchLen = last.chars; still = 0; grew = true; return; }
+        if (!grew) return;                    // 처음부터 완성돼 있던 블록은 무시
+        still++;
+        if (still < 2) return;
+
+        grew = false;
+        if (seen.has(last.el)) return;
+        seen.add(last.el);
+
+        const model = detectModel();
+        log.push({ ts: Date.now(), room: roomId(), model, chars: last.chars, role: last.role });
+        if (log.length > MAX_LOG) log = log.slice(-MAX_LOG);
+        GM_setValue(LOG_KEY, log);
+
+        const st = roomStats();
+        saveRoomAggregate(st, model);
+        renderHud();
+        if (panel && panel.style.display === 'block') renderPanel();
+    }
+
+    /* ===================== 호버 툴팁 ===================== */
+    let tip;
+
+    function setupHover() {
+        tip = document.createElement('div');
+        tip.id = 'cds-tip';
+        document.body.appendChild(tip);
+
+        document.addEventListener('mouseover', (e) => {
+            if (!cfg.hover) return;
+            const el = e.target.closest ? e.target.closest(MSG_SEL) : null;
+            if (!el || el.closest('#cds-panel, #cd-dock')) { tip.style.display = 'none'; return; }
+
+            const text = (el.innerText || '').replace(/\u200b/g, '');
+            const chars = text.length;
+            if (chars < 1) { tip.style.display = 'none'; return; }
+
+            const role = classify(el);
+            const st = roomStats();
+            const base = role === 'char' ? st.charAvg : st.meAvg;
+            const g = globalAvg();
+            const gBase = role === 'char' ? g.charAvg : g.meAvg;
+            const p = pct(chars, base);
+            const gp = pct(chars, gBase);
+            const label = role === 'char' ? '캐릭터' : (role === 'me' ? '내 메시지' : '분류 불명');
+            const cls = role === 'char' ? 'char' : 'me';
+
+            tip.innerHTML = `<span class="role ${cls}">${label}</span> <b>${chars.toLocaleString()}</b>자
+                <span style="color:#6b7382">(공백 제외 ${text.replace(/\s/g, '').length.toLocaleString()})</span><br>
+                이 방 평균 <b>${base.toLocaleString()}</b> · <span class="${pctClass(p)}">${pctText(p)}</span><br>
+                전체 평균 <b>${gBase.toLocaleString()}</b> · <span class="${pctClass(gp)}">${pctText(gp)}</span>`;
+            tip.style.display = 'block';
+        }, true);
+
+        document.addEventListener('mousemove', (e) => {
+            if (tip.style.display !== 'block') return;
+            const pad = 14;
+            let x = e.clientX + pad, y = e.clientY + pad;
+            const r = tip.getBoundingClientRect();
+            if (x + r.width > window.innerWidth - 8) x = e.clientX - r.width - pad;
+            if (y + r.height > window.innerHeight - 8) y = e.clientY - r.height - pad;
+            tip.style.left = Math.max(4, x) + 'px';
+            tip.style.top = Math.max(4, y) + 'px';
+        }, true);
+
+        document.addEventListener('mouseout', (e) => {
+            const el = e.target.closest ? e.target.closest(MSG_SEL) : null;
+            if (el) tip.style.display = 'none';
+        }, true);
+    }
+
     /* ===================== HUD ===================== */
     let hud;
     function renderHud() {
-        if (!cfg.hud || !isChatRoom()) { if (hud) hud.style.display = 'none'; return; }
+        const panelOpen = panel && panel.style.display === 'block';
+        if (!cfg.hud || !isChatRoom() || panelOpen) { if (hud) hud.style.display = 'none'; return; }
+
         if (!hud) {
             hud = document.createElement('div');
             hud.id = 'cds-hud';
             hud.title = '클릭하면 상세 통계';
-            hud.addEventListener('click', (e) => {
-                e.stopPropagation();
-                panel.style.display = 'block';
-                renderPanel();
-            });
+            hud.addEventListener('click', (e) => { e.stopPropagation(); openPanel(true); });
             document.body.appendChild(hud);
         }
         hud.style.display = 'block';
 
-        const last = log[log.length - 1];
-        if (!last) {
-            hud.innerHTML = `<span class="m">${esc(detectModel())}</span><br>응답을 기다리는 중`;
+        const st = roomStats();
+        const model = detectModel();
+        const g = globalAvg();
+        const lastChar = st.charLens.length ? st.charLens[st.charLens.length - 1] : 0;
+        const p = pct(lastChar, st.charAvg);
+        const gp = pct(lastChar, g.charAvg);
+
+        if (!st.charLens.length) {
+            hud.innerHTML = `<span class="m">${esc(model)}</span><br>아직 캐릭터 메시지가 없습니다`;
             return;
         }
-        const s = summary();
-        const mAvg = avg(s.byModel[last.model] || []);
-        const pModel = pct(last.chars, mAvg);
-        const pAll = pct(last.chars, s.overall);
-        hud.innerHTML = `<span class="m">${esc(last.model)}</span><br>
-            마지막 응답 <b>${last.chars.toLocaleString()}</b>자<br>
-            이 모델 평균 <b>${mAvg.toLocaleString()}</b> · <span class="${pctClass(pModel)}">${pctText(pModel)}</span><br>
-            전체 평균 <b>${s.overall.toLocaleString()}</b> · <span class="${pctClass(pAll)}">${pctText(pAll)}</span>`;
+        hud.innerHTML = `<span class="m">${esc(model)}</span><br>
+            마지막 캐릭터 <b>${lastChar.toLocaleString()}</b>자<br>
+            이 방 평균 <b>${st.charAvg.toLocaleString()}</b> <span class="${pctClass(p)}">${p === null ? '' : (p > 0 ? '+' : '') + p + '%'}</span><br>
+            전체 평균 <b>${g.charAvg.toLocaleString()}</b> <span class="${pctClass(gp)}">${gp === null ? '' : (gp > 0 ? '+' : '') + gp + '%'}</span>`;
     }
 
     /* ===================== 패널 ===================== */
     let panel;
+
     function build() {
         panel = document.createElement('div');
         panel.id = 'cds-panel';
@@ -314,124 +456,180 @@
             panel.addEventListener(t, e => e.stopPropagation()));
     }
 
+    function openPanel(force) {
+        const on = panel.style.display === 'block';
+        const show = force === undefined ? !on : force;
+        panel.style.display = show ? 'block' : 'none';
+        cdDockOffset(show ? panel.offsetWidth : 0);
+        if (show) renderPanel();
+        renderHud();
+    }
+
     function renderPanel() {
-        const s = summary();
-        const cur = detectModel();
-        const last = log[log.length - 1];
-        const recent = log.slice(-30);
-        const mList = s.byModel[cur] || [];
-        const mAvg = avg(mList);
-        const recent5 = avg(log.slice(-5).map(x => x.chars));
+        const st = roomStats();
+        const model = detectModel();
+        const g = globalAvg();
+        saveRoomAggregate(st, model);
 
-        // "지금 몇 점" - 최근 5응답 평균이 이 모델의 평소 평균 대비 몇 %인지 (100 = 평소와 동일)
-        const score = mAvg ? Math.max(0, Math.min(200, Math.round((recent5 / mAvg) * 100))) : 0;
-        const scoreCls = score >= 105 ? 'cds-up' : (score >= 90 ? 'cds-flat' : 'cds-down');
-        const verdict = !mAvg ? '데이터가 더 필요합니다'
-            : score >= 115 ? '평소보다 길게 씁니다'
-            : score >= 90 ? '평소와 비슷합니다'
-            : score >= 70 ? '평소보다 짧아졌습니다'
-            : '눈에 띄게 짧아졌습니다';
+        const lastChar = st.charLens.length ? st.charLens[st.charLens.length - 1] : 0;
+        const pRoom = pct(lastChar, st.charAvg);
+        const pAll = pct(lastChar, g.charAvg);
 
-        const chartMax = Math.max(1, ...recent.map(x => x.chars));
-        const avgY = s.overall && chartMax ? (1 - s.overall / chartMax) * 94 : 0;
+        // 모델별 집계 (관찰 기록 기준)
+        const byModel = {};
+        log.forEach(x => {
+            if (x.role !== 'char') return;
+            const k = x.model || '알 수 없음';
+            (byModel[k] = byModel[k] || []).push(x.chars);
+        });
+        const logAvg = avg(log.filter(x => x.role === 'char').map(x => x.chars));
+
+        // 이 방 메시지를 시간 순서대로 막대로
+        const series = st.msgs.slice(-40);
+        const maxLen = Math.max(1, ...series.map(m => m.chars));
+        const avgY = st.charAvg && maxLen ? (1 - st.charAvg / maxLen) * 84 : 0;
+
+        const unknown = st.msgs.filter(m => m.role === 'other').length;
 
         panel.innerHTML = `
-            <h3>응답 글자수 통계</h3>
+            <h3>글자수 · 모델 기록</h3>
+            <div style="font-size:11.5px; color:#6b7382; margin-bottom:12px;">
+                지금 화면에 있는 메시지를 직접 세서 만든 값입니다. 메시지에 마우스를 올리면 그 메시지 글자수가 바로 뜹니다.
+            </div>
 
             <div class="cds-card">
-                <div class="cds-model">현재 모델 · ${esc(cur)}</div>
-                <div class="cds-score ${scoreCls}">${mAvg ? score : '--'}<small> / 100 (평소=100)</small></div>
-                <div class="cds-line">${verdict}</div>
-                <div class="cds-line">
-                    마지막 응답 <b>${last ? last.chars.toLocaleString() : '-'}</b>자
-                    ${last ? `<span class="${pctClass(pct(last.chars, mAvg))}">(${pctText(pct(last.chars, mAvg))})</span>` : ''}<br>
-                    이 모델 평균 <b>${mAvg.toLocaleString()}</b>자 · ${mList.length}회<br>
-                    전체 평균 <b>${s.overall.toLocaleString()}</b>자 · ${s.total}회<br>
-                    이 모델은 전체 평균보다 <span class="${pctClass(pct(mAvg, s.overall))}">${pctText(pct(mAvg, s.overall))}</span>
+                <div class="cds-cap">현재 모델</div>
+                <div class="cds-big" style="font-size:19px; color:#fff;">${esc(model)}</div>
+                <div style="margin-top:12px;">
+                    <div class="cds-kv"><span>마지막 캐릭터 메시지</span><b>${lastChar.toLocaleString()}자</b></div>
+                    <div class="cds-kv"><span>이 방 캐릭터 평균 대비</span><b class="${pctClass(pRoom)}">${pctText(pRoom)}</b></div>
+                    <div class="cds-kv"><span>전체 평균 대비</span><b class="${pctClass(pAll)}">${pctText(pAll)}</b></div>
                 </div>
             </div>
 
             <div class="cds-card">
-                <div class="cds-model">최근 ${recent.length}개 응답 길이</div>
+                <div class="cds-cap">이 채팅방</div>
+                <div class="cds-kv"><span>캐릭터 메시지</span><b>${st.charLens.length}개</b></div>
+                <div class="cds-kv"><span>캐릭터 평균 글자수</span><b>${st.charAvg.toLocaleString()}자</b></div>
+                <div class="cds-kv"><span>가장 긴 / 짧은 캐릭터 메시지</span><b>${st.charMax.toLocaleString()} / ${st.charMin.toLocaleString()}</b></div>
+                <div class="cds-kv"><span>내 메시지</span><b>${st.meLens.length}개</b></div>
+                <div class="cds-kv"><span>내 평균 글자수</span><b>${st.meAvg.toLocaleString()}자</b></div>
+                ${unknown ? `<div class="cds-kv"><span style="color:#ffd93d">분류 불명</span><b>${unknown}개</b></div>` : ''}
+            </div>
+
+            <div class="cds-card">
+                <div class="cds-cap">이 방 메시지 길이 (최근 ${series.length}개)</div>
                 <div class="cds-chart">
-                    ${s.overall ? `<div class="cds-avgline" style="top:${8 + avgY}px;"></div>` : ''}
-                    ${recent.map(x => {
-                        const h = Math.max(3, Math.round((x.chars / chartMax) * 100));
-                        const r = s.overall ? x.chars / s.overall : 1;
-                        const cls = r >= 1 ? '' : (r >= 0.8 ? ' mid' : ' low');
+                    ${st.charAvg ? `<div class="cds-avg" style="top:${8 + avgY}px;"></div>` : ''}
+                    ${series.map(m => {
+                        const h = Math.max(3, Math.round((m.chars / maxLen) * 100));
+                        let cls = m.role === 'me' ? ' me' : '';
+                        if (m.role === 'char' && st.charAvg) {
+                            const r = m.chars / st.charAvg;
+                            cls = r >= 1 ? '' : (r >= 0.8 ? ' mid' : ' low');
+                        }
                         return `<div class="cds-bar${cls}" style="height:${h}%"
-                            title="${new Date(x.ts).toLocaleString()}\n${esc(x.model)}\n${x.chars}자"></div>`;
+                            title="${m.role === 'char' ? '캐릭터' : '나'} · ${m.chars}자"></div>`;
                     }).join('')}
                 </div>
-                <div class="cds-axis"><span>오래된 응답</span><span>주황 점선 = 전체 평균</span><span>최근</span></div>
+                <div class="cds-axis"><span>파랑 = 내 메시지</span><span>주황 점선 = 캐릭터 평균</span><span>최근 →</span></div>
             </div>
 
             <div class="cds-card">
-                <div class="cds-model">모델별 비교</div>
-                <table class="cds-tbl">
-                    <tr><th>모델</th><th class="n">응답</th><th class="n">평균 글자</th><th class="n">전체 대비</th></tr>
-                    ${Object.keys(s.byModel).sort((a, b) => s.byModel[b].length - s.byModel[a].length).map(k => {
-                        const a = avg(s.byModel[k]);
-                        const p = pct(a, s.overall);
-                        return `<tr>
-                            <td>${esc(k)}</td>
-                            <td class="n">${s.byModel[k].length}</td>
-                            <td class="n">${a.toLocaleString()}</td>
-                            <td class="n ${pctClass(p)}">${p === null ? '-' : (p > 0 ? '+' : '') + p + '%'}</td>
-                        </tr>`;
-                    }).join('')}
-                </table>
+                <div class="cds-cap">모델별 캐릭터 응답 길이</div>
+                ${Object.keys(byModel).length === 0
+                    ? `<div style="font-size:12px;color:#6b7382;line-height:1.6;">아직 기록이 없습니다.
+                        모델은 응답을 받는 순간에만 알 수 있어서, 스크립트를 깐 뒤에 받은 응답부터 쌓입니다.</div>`
+                    : `<table class="cds-tbl">
+                        <tr><th>모델</th><th class="n">응답</th><th class="n">평균 글자</th><th class="n">기록 평균 대비</th></tr>
+                        ${Object.keys(byModel).sort((a, b) => byModel[b].length - byModel[a].length).map(k => {
+                            const a = avg(byModel[k]);
+                            const p = pct(a, logAvg);
+                            return `<tr><td>${esc(k)}</td><td class="n">${byModel[k].length}</td>
+                                <td class="n">${a.toLocaleString()}</td>
+                                <td class="n ${pctClass(p)}">${p === null ? '-' : (p > 0 ? '+' : '') + p + '%'}</td></tr>`;
+                        }).join('')}
+                       </table>`}
+            </div>
+
+            <div class="cds-card">
+                <div class="cds-cap">지나온 채팅방 (${Object.keys(rooms).length}개)</div>
+                ${Object.keys(rooms).length === 0
+                    ? `<div style="font-size:12px;color:#6b7382;">아직 없습니다.</div>`
+                    : `<table class="cds-tbl">
+                        <tr><th>방</th><th>마지막 모델</th><th class="n">캐릭터 평균</th><th class="n">개수</th></tr>
+                        ${Object.entries(rooms).sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0)).slice(0, 20).map(([id, r]) => `
+                            <tr><td>${esc(id.slice(0, 8))}</td><td>${esc(r.model || '-')}</td>
+                            <td class="n">${r.charCount ? Math.round(r.charTotal / r.charCount).toLocaleString() : '-'}</td>
+                            <td class="n">${r.charCount || 0}</td></tr>`).join('')}
+                       </table>`}
             </div>
 
             <div class="cds-row">
                 <input type="checkbox" id="cds-hudchk" ${cfg.hud ? 'checked' : ''}>
-                <label for="cds-hudchk">채팅 화면에 작은 글자수 표시 띄우기</label>
+                <label for="cds-hudchk">채팅 화면에 작은 표시 띄우기</label>
+            </div>
+            <div class="cds-row">
+                <input type="checkbox" id="cds-hoverchk" ${cfg.hover ? 'checked' : ''}>
+                <label for="cds-hoverchk">메시지에 마우스 올리면 글자수 툴팁</label>
             </div>
             <button type="button" class="cds-btn" id="cds-export">기록 복사 (CSV)</button>
             <button type="button" class="cds-btn" id="cds-reset">기록 초기화</button>
             <button type="button" class="cds-btn" id="cds-close">닫기</button>
 
             <div class="cds-note">
-                모델 이름은 입력창 옆의 선택 버튼 글자를 읽어옵니다. 응답 도중에 모델을 바꾸면 바뀐 이름으로 기록됩니다.
-                네트워크나 API는 건드리지 않고 화면에 그려진 내용만 셉니다.
+                화자 구분은 케덕이 메시지에 쓰는 색 변수(--color-char-message / --color-desc-message)로 판별합니다.
+                "분류 불명"이 많이 잡히면 알려주세요. 모델 이름은 모델 선택창의 슬러그와 표시명에서 읽습니다.
             </div>
         `;
 
-        panel.querySelector('#cds-close').addEventListener('click', () => { panel.style.display = 'none'; });
+        panel.querySelector('#cds-close').addEventListener('click', () => openPanel(false));
         panel.querySelector('#cds-hudchk').addEventListener('change', e => {
             cfg.hud = e.target.checked; GM_setValue(CFG_KEY, cfg); renderHud();
         });
+        panel.querySelector('#cds-hoverchk').addEventListener('change', e => {
+            cfg.hover = e.target.checked; GM_setValue(CFG_KEY, cfg);
+            if (!cfg.hover && tip) tip.style.display = 'none';
+        });
         panel.querySelector('#cds-reset').addEventListener('click', () => {
-            log = []; GM_setValue(LOG_KEY, log); renderPanel(); renderHud();
+            log = []; rooms = {};
+            GM_setValue(LOG_KEY, log); GM_setValue(ROOM_KEY, rooms);
+            renderPanel(); renderHud();
         });
         panel.querySelector('#cds-export').addEventListener('click', () => {
-            const csv = '시각,모델,글자수,채팅방\n' + log.map(x =>
-                `${new Date(x.ts).toISOString()},"${x.model}",${x.chars},${x.room}`).join('\n');
-            const ta = document.createElement('textarea');
-            ta.value = csv; ta.style.cssText = 'position:fixed;opacity:0;';
-            document.body.appendChild(ta); ta.select();
-            try { document.execCommand('copy'); } catch (e) {}
-            ta.remove();
-            alert('CSV를 클립보드에 복사했습니다.');
+            const rows = ['시각,방,모델,화자,글자수'];
+            log.forEach(x => rows.push(`${new Date(x.ts).toISOString()},${x.room},"${x.model}",${x.role},${x.chars}`));
+            rows.push('');
+            rows.push('현재 방 메시지 목록');
+            rows.push('순번,화자,글자수');
+            st.msgs.forEach((m, i) => rows.push(`${i + 1},${m.role === 'char' ? '캐릭터' : '나'},${m.chars}`));
+            copy(rows.join('\n'));
         });
     }
 
+    function copy(text) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.cssText = 'position:fixed;opacity:0;';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        ta.remove();
+    }
+
     function esc(s) {
-        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
     function start() {
         build();
-        addLauncher('📊', '응답 글자수 통계', '#ff9f43', () => {
-            const on = panel.style.display === 'block';
-            panel.style.display = on ? 'none' : 'block';
-            if (!on) renderPanel();
-        });
+        setupHover();
+        cdAddLauncher(CD_SLOT, '📊', '글자수 · 모델 기록', '#ff9f43', () => openPanel());
 
         renderHud();
-        // 1초 폴링. MutationObserver로 스트리밍 텍스트를 좇으면 초당 수십 번 콜백이 돌아 무거워진다.
         setInterval(tick, 900);
-        setInterval(() => { if (cfg.hud) renderHud(); }, 3000);
+        setInterval(() => { if (cfg.hud) renderHud(); }, 4000);
     }
 
     if (document.readyState === 'loading') {

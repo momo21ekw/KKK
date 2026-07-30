@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         케덕 2. 채팅방 캐릭터 가이드라인 (티팟 스타일)
+// @name         케덕 2. 채팅방 캐릭터 가이드라인
 // @namespace    caveduck-manager
-// @version      1.0
-// @description  채팅 중에 캐릭터 정보 / 세계관 / 크리에이터 코멘트를 티팟처럼 옆 패널에서 탭으로 넘겨봅니다. 채팅방별로 캐릭터 링크를 한 번 넣어두면 계속 기억하고, 내용은 캐시해서 다음부터 즉시 뜹니다.
+// @version      1.1
+// @description  채팅 중에 캐릭터 정보 / 세계관 / 크리에이터 코멘트를 옆 패널에서 탭으로 넘겨봅니다. 채팅방별로 캐릭터 링크를 한 번 넣어두면 계속 기억하고, 내용은 캐시해서 다음부터 즉시 뜹니다.
 // @match        *://caveduck.io/*
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -30,30 +30,91 @@
         return m ? m[1] : null;
     }
 
-    /* ===================== 공용 런처 독 (1번 스크립트와 공유) ===================== */
-    function getDock() {
+    /* ===================== 공용 런처 독 =====================
+       스크립트를 몇 개 깔든 버튼이 한 줄로, 항상 같은 순서로 놓이게 한다. */
+    const CD_SLOT = 2;
+
+    function cdDock() {
         let dock = document.getElementById('cd-dock');
         if (dock) return dock;
         dock = document.createElement('div');
         dock.id = 'cd-dock';
-        let top = 30;
-        try { const s = JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); if (s) top = s.top; } catch (e) {}
-        dock.style.cssText = `position:fixed; right:0; top:${top}%; z-index:2147483000;
-            display:flex; flex-direction:column; gap:4px; align-items:flex-end; padding:4px 0;`;
+        let top = 28;
+        try { const s = JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); if (s && s.top) top = s.top; } catch (e) {}
+        dock.style.cssText = 'position:fixed; right:0; top:' + top + '%; z-index:2147483600;' +
+            'display:flex; flex-direction:column; gap:3px; align-items:flex-end; padding:3px 0; transition:right .18s, opacity .18s;';
         document.body.appendChild(dock);
+        cdDragSetup(dock);
+        cdOverlapWatch(dock);
         return dock;
     }
 
-    function addLauncher(label, title, color, onClick) {
+    function cdDragSetup(dock) {
+        const grip = document.createElement('div');
+        grip.textContent = '⠿';
+        grip.title = '드래그해서 위치 옮기기';
+        grip.dataset.slot = '0';
+        grip.style.cssText = 'width:18px; height:15px; line-height:15px; text-align:center; color:#999;' +
+            'cursor:grab; font-size:11px; background:rgba(0,0,0,.55); border-radius:4px 0 0 4px; user-select:none;';
+        dock.appendChild(grip);
+        let on = false, sy = 0, st = 0;
+        grip.addEventListener('mousedown', (e) => {
+            on = true; sy = e.clientY; st = dock.getBoundingClientRect().top;
+            e.preventDefault(); e.stopPropagation();
+        });
+        document.addEventListener('mousemove', (e) => {
+            if (!on) return;
+            const p = Math.max(1, Math.min(90, ((st + e.clientY - sy) / window.innerHeight) * 100));
+            dock.style.top = p + '%';
+        });
+        document.addEventListener('mouseup', () => {
+            if (!on) return;
+            on = false;
+            try { localStorage.setItem('cd_dock_pos', JSON.stringify({ top: parseFloat(dock.style.top) })); } catch (e) {}
+        });
+    }
+
+    // 케덕은 닫힌 모달도 DOM에 남겨두므로, 존재 여부로 판단하면 독이 영구히 숨는다.
+    // 화면에 실제로 보이고 좌표까지 겹칠 때만 비켜준다.
+    function cdOverlapWatch(dock) {
+        setInterval(() => {
+            const r = dock.getBoundingClientRect();
+            let hide = false;
+            document.querySelectorAll('[role="dialog"], [role="menu"], [aria-modal="true"]').forEach(m => {
+                if (hide) return;
+                if (m.id && m.id.indexOf('cd') === 0) return;
+                if (m.closest('#cd-dock')) return;
+                const state = m.getAttribute('data-state');
+                if (state && state !== 'open') return;
+                const mr = m.getBoundingClientRect();
+                if (mr.width < 24 || mr.height < 24) return;
+                if (mr.right > r.left && mr.left < r.right && mr.bottom > r.top && mr.top < r.bottom) hide = true;
+            });
+            dock.style.opacity = hide ? '0' : '1';
+            dock.style.pointerEvents = hide ? 'none' : 'auto';
+        }, 500);
+    }
+
+    function cdAddLauncher(slot, label, title, color, onClick) {
+        const dock = cdDock();
         const b = document.createElement('button');
         b.type = 'button';
         b.textContent = label;
         b.title = title;
-        b.style.cssText = `width:34px; height:34px; border:none; border-radius:10px 0 0 10px; cursor:pointer;
-            background:${color}; color:#111; font-size:15px; line-height:1; box-shadow:-2px 2px 8px rgba(0,0,0,.5);`;
+        b.dataset.slot = String(slot);
+        b.style.cssText = 'width:32px; height:32px; border:none; border-radius:9px 0 0 9px; cursor:pointer;' +
+            'background:' + color + '; color:#111; font-size:14px; line-height:1; flex:0 0 auto; position:relative;' +
+            'box-shadow:-2px 2px 7px rgba(0,0,0,.5);';
         b.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
-        getDock().appendChild(b);
+        dock.appendChild(b);
+        Array.from(dock.children)
+            .sort((x, y) => (+x.dataset.slot || 99) - (+y.dataset.slot || 99))
+            .forEach(el => dock.appendChild(el));
         return b;
+    }
+
+    function cdDockOffset(px) {
+        cdDock().style.right = (px || 0) + 'px';
     }
 
     /* ===================== 스타일 ===================== */
@@ -72,7 +133,7 @@
         #cdc-panel.right #cdc-grip { left:-3px; }
         #cdc-grip:hover { background:rgba(90,190,255,.3); }
 
-        /* 상단 1차 탭 - 티팟의 "캐릭터 가이드라인 / 채팅 목록" 구조 */
+        /* 상단 1차 탭 */
         .cdc-top { display:flex; border-bottom:1px solid #26262f; flex-shrink:0; }
         .cdc-top button {
             flex:1; padding:13px 6px; border:none; background:transparent; cursor:pointer;
@@ -86,7 +147,7 @@
             font-size:11px; padding:4px 8px; cursor:pointer; }
         .cdc-mini:hover { color:#fff; border-color:#5abeff; }
 
-        /* 2차 탭 - 좌우 화살표로 넘기는 가로 스트립 (티팟과 동일한 조작감) */
+        /* 2차 탭 - 좌우 화살표로 넘기는 가로 스트립 */
         .cdc-sub { display:flex; align-items:center; gap:2px; border-bottom:1px solid #22222a; flex-shrink:0; padding:0 2px; }
         .cdc-arrow { border:none; background:transparent; color:#777; cursor:pointer; font-size:13px; padding:6px 4px; flex-shrink:0; }
         .cdc-arrow:hover { color:#fff; }
@@ -211,6 +272,8 @@
         panel.classList.toggle('on', show);
         cfg.open = show;
         GM_setValue(CFG_KEY, cfg);
+        // 패널을 오른쪽에 붙였을 때만 독을 왼쪽으로 밀어준다
+        cdDockOffset(show && cfg.side === 'right' ? panel.offsetWidth : 0);
         if (show) openForCurrentRoom();
     }
 
@@ -457,7 +520,7 @@
     function start() {
         if (!isChatRoom()) return;   // 채팅방에서만 뜬다. 목록 페이지에서는 아무것도 하지 않는다.
         build();
-        addLauncher('📖', '캐릭터 가이드라인', '#5abeff', () => toggle());
+        cdAddLauncher(CD_SLOT, '📖', '캐릭터 가이드라인', '#5abeff', () => toggle());
         if (cfg.open) toggle(true);
 
         // SPA 라우팅으로 다른 채팅방으로 이동하면 그 방의 캐릭터로 갈아탄다
