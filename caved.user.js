@@ -1,17 +1,18 @@
 // ==UserScript==
 // @name         케이브덕 커스텀 매니저
 // @namespace    http://tampermonkey.net/
-// @version      15.0
-// @description  우측 고정 리사이즈 가능한 슬라이드 설정 패널, 메인 배너/섹션 제목 숨기기, 단어경계/포괄 태그 매칭 선택, 제작자 차단(케이브덕 숨김목록 동기화 지원), 메모 검색/불러오기, 채팅방 캐릭터 정보 사이드 패널(GM_xmlhttpRequest 기반), 서버 알리미(Claude/Gemini), 성능 최적화
+// @version      16.0
+// @description  우측 고정 리사이즈 가능한 슬라이드 설정 패널, 메인 배너/섹션 제목 숨기기, 단어경계/포괄 태그 매칭 선택, 제작자 차단(케이브덕 숨김목록 무클릭 자동 수집), 메모 검색/불러오기, 캐릭터 정보 다중 전략 로더, 응답 속도 실측 그래프, 출석 도우미, API 진단 로그
 // @match        *://caveduck.io/*
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_addStyle
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      status.claude.com
-// @connect      aistudio.google.com
+// @connect      status.cloud.google.com
 // @connect      caveduck.io
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -19,6 +20,9 @@
 
     const CONFIG_KEY = 'caveduck_premium_manager_config';
     const MEMO_KEY = 'caveduck_premium_manager_memos';
+    const HIDDEN_KEY = 'caveduck_harvested_hidden_handles';   // 케이브덕 숨김/차단 목록에서 수집한 핸들 저장소
+    const METRICS_KEY = 'caveduck_response_metrics';          // 내 채팅 응답 속도 실측 히스토리
+    const RECIPE_KEY = 'caveduck_learned_recipes';            // 스니퍼가 학습한 요청 레시피(출석/차단목록 등)
 
     // 기본 설정값 (배너 숨기기, 선호 태그, 차단 태그, 투명도 조절)
     const defaultConfig = {
@@ -33,8 +37,228 @@
         panelWidth: 420,           // 커스텀 매니저 창 너비 기본값(px), 드래그로 조절 가능
         charInfoPanelWidth: 380,   // 채팅방 캐릭터 정보 사이드 패널 너비 기본값(px)
         showCharInfoPanel: true,   // 채팅방 캐릭터 정보 사이드 패널 사용 여부
-        syncCaveduckHidden: false  // 케이브덕 자체 "차단·숨김 관리" 목록 자동 동기화 여부
+        syncCaveduckHidden: true,  // 케이브덕 "차단·숨김 관리" 창이 열릴 때 무클릭 자동 수집
+        autoPaginateSync: false,   // 자동 수집 시 페이지네이션까지 스크립트가 넘길지 (기본 꺼둠 - 수동 이동이 더 안전)
+        metricsEnabled: true,      // 내 채팅 응답 속도 실측 기록 사용 여부
+        autoAttendance: false      // 학습된 출석 요청을 하루 1회 자동 재생
     };
+
+    // ===================== 페이지 네트워크 스니퍼 =====================
+    // 이 스크립트의 4개 기능(캐릭터 정보 / 차단목록 / 출석 / 응답속도)은 모두
+    // "케이브덕이 실제로 어떤 API를 쓰는지"를 알아야 동작한다. HTML 클래스명을 추측해서
+    // 긁는 방식은 사이트가 조금만 바뀌어도 전부 깨지므로, 페이지 자신이 보내는
+    // fetch / XMLHttpRequest 를 관찰해서 실제 엔드포인트와 응답을 그대로 확보한다.
+    //
+    // document-start 시점에 후킹해야 초기 로딩 요청까지 잡을 수 있어 @run-at을 옮겼다.
+    const netLog = [];              // 최근 요청 기록 (진단 탭에 표시)
+    const MAX_NET_LOG = 80;
+    const jsonCache = [];           // JSON 본문까지 보관한 기록 (기능들이 여기서 데이터를 꺼내 씀)
+    const MAX_JSON_CACHE = 40;
+    let learnedRecipes = {};        // { attendance: {...}, hiddenList: {...} }
+
+    const INTEREST = {
+        character: /(character|persona|profile)/i,
+        talk: /(talk|chat|room|conversation|message|completion|stream|generate)/i,
+        hidden: /(hidden|hide|block|mute|ban)/i,
+        attendance: /(attend|checkin|check-in|daily|reward|point|mission|stamp)/i
+    };
+
+    function classifyUrl(url) {
+        const tags = [];
+        for (const key in INTEREST) {
+            if (INTEREST[key].test(url)) tags.push(key);
+        }
+        return tags;
+    }
+
+    function pushNetLog(entry) {
+        netLog.unshift(entry);
+        if (netLog.length > MAX_NET_LOG) netLog.length = MAX_NET_LOG;
+    }
+
+    function pushJsonCache(entry) {
+        jsonCache.unshift(entry);
+        if (jsonCache.length > MAX_JSON_CACHE) jsonCache.length = MAX_JSON_CACHE;
+    }
+
+    // 요청 헤더를 평면 객체로 정규화 (나중에 GM_xmlhttpRequest로 같은 요청을 재현할 때 필요)
+    function normalizeHeaders(input, init) {
+        const out = {};
+        try {
+            const collect = (h) => {
+                if (!h) return;
+                if (typeof h.forEach === 'function' && !Array.isArray(h)) {
+                    h.forEach((v, k) => { out[String(k).toLowerCase()] = String(v); });
+                } else if (Array.isArray(h)) {
+                    h.forEach(pair => { if (pair && pair.length === 2) out[String(pair[0]).toLowerCase()] = String(pair[1]); });
+                } else if (typeof h === 'object') {
+                    for (const k in h) out[String(k).toLowerCase()] = String(h[k]);
+                }
+            };
+            if (input && typeof input === 'object' && input.headers) collect(input.headers);
+            if (init && init.headers) collect(init.headers);
+        } catch (e) { /* 헤더 수집 실패는 치명적이지 않음 */ }
+        return out;
+    }
+
+    // 재현 가능한 "레시피"로 저장. 인증 헤더(Authorization 등)가 포함되므로
+    // GM 저장소(로컬)에만 두고 외부로 절대 전송하지 않는다.
+    function learnRecipe(kind, recipe) {
+        learnedRecipes[kind] = recipe;
+        try { GM_setValue(RECIPE_KEY, learnedRecipes); } catch (e) { /* 저장 실패 무시 */ }
+    }
+
+    function recordResult(kind, url, method, headers, bodyText, status, timing) {
+        const tags = classifyUrl(url);
+        pushNetLog({
+            ts: Date.now(), url, method, status,
+            tags, ttfb: timing && timing.ttfb, total: timing && timing.total,
+            bytes: bodyText ? bodyText.length : 0
+        });
+
+        if (!bodyText) return;
+
+        // JSON 응답만 캐시에 담는다 (HTML/이미지 등은 의미가 없음)
+        let json = null;
+        const trimmed = bodyText.slice(0, 400000);
+        if (/^\s*[[{]/.test(trimmed)) {
+            try { json = JSON.parse(trimmed); } catch (e) { json = null; }
+        }
+        if (json) pushJsonCache({ ts: Date.now(), url, method, tags, json });
+
+        // 차단/숨김 목록 엔드포인트를 발견하면 재현 레시피로 학습해 둔다
+        if (tags.includes('hidden') && json) {
+            learnRecipe('hiddenList', { url, method: method || 'GET', headers });
+        }
+        // 출석/보상 계열은 POST 요청일 때만 의미가 있다
+        if (tags.includes('attendance') && (method || '').toUpperCase() !== 'GET') {
+            learnRecipe('attendance', { url, method: method.toUpperCase(), headers, body: null });
+        }
+    }
+
+    // 채팅 응답 스트리밍 요청은 응답 속도 실측 대상
+    function maybeRecordMetric(url, timing, bodyLength) {
+        if (!config || config.metricsEnabled === false) return;
+        if (!timing || !timing.ttfb) return;
+        if (!INTEREST.talk.test(url)) return;
+        if (bodyLength < 40) return; // 핑/폴링성 짧은 응답 제외
+
+        const cps = timing.total > 0 ? Math.round((bodyLength / timing.total) * 1000) : 0;
+        metrics.push({
+            ts: Date.now(),
+            ttfb: Math.round(timing.ttfb),
+            total: Math.round(timing.total),
+            chars: bodyLength,
+            cps
+        });
+        if (metrics.length > 200) metrics.splice(0, metrics.length - 200);
+        try { GM_setValue(METRICS_KEY, metrics); } catch (e) { /* 무시 */ }
+        scheduleMetricsRender();
+    }
+
+    function installNetworkSniffer() {
+        let W;
+        try {
+            W = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+        } catch (e) {
+            W = window;
+        }
+
+        // ---- fetch 후킹 ----
+        try {
+            const origFetch = W.fetch;
+            if (typeof origFetch === 'function' && !origFetch.__cdHooked) {
+                const hooked = function (input, init) {
+                    const url = typeof input === 'string' ? input : (input && input.url) || '';
+                    const method = (init && init.method) || (input && input.method) || 'GET';
+                    const headers = normalizeHeaders(input, init);
+                    const started = (W.performance || performance).now();
+
+                    const p = origFetch.apply(this, arguments);
+                    if (!url || !p || typeof p.then !== 'function') return p;
+
+                    return p.then((res) => {
+                        const ttfb = (W.performance || performance).now() - started;
+                        try {
+                            const ct = (res.headers && res.headers.get('content-type')) || '';
+                            const interesting = classifyUrl(url).length > 0;
+                            if (interesting && res.clone) {
+                                res.clone().text().then((text) => {
+                                    const total = (W.performance || performance).now() - started;
+                                    const timing = { ttfb, total };
+                                    if (/json|text|event-stream/i.test(ct) || !ct) {
+                                        recordResult('fetch', url, method, headers, text, res.status, timing);
+                                    } else {
+                                        recordResult('fetch', url, method, headers, null, res.status, timing);
+                                    }
+                                    maybeRecordMetric(url, timing, text ? text.length : 0);
+                                }).catch(() => {});
+                            } else {
+                                recordResult('fetch', url, method, headers, null, res.status, { ttfb, total: ttfb });
+                            }
+                        } catch (e) { /* 관찰 실패가 원래 요청을 깨뜨려선 안 됨 */ }
+                        return res;
+                    });
+                };
+                hooked.__cdHooked = true;
+                W.fetch = hooked;
+            }
+        } catch (e) {
+            console.warn('[케이브덕 매니저] fetch 후킹 실패:', e);
+        }
+
+        // ---- XMLHttpRequest 후킹 ----
+        try {
+            const XHR = W.XMLHttpRequest;
+            if (XHR && XHR.prototype && !XHR.prototype.__cdHooked) {
+                const origOpen = XHR.prototype.open;
+                const origSend = XHR.prototype.send;
+                const origSetHeader = XHR.prototype.setRequestHeader;
+
+                XHR.prototype.open = function (method, url) {
+                    this.__cdMethod = method;
+                    this.__cdUrl = url;
+                    this.__cdHeaders = {};
+                    return origOpen.apply(this, arguments);
+                };
+                XHR.prototype.setRequestHeader = function (k, v) {
+                    try { if (this.__cdHeaders) this.__cdHeaders[String(k).toLowerCase()] = String(v); } catch (e) {}
+                    return origSetHeader.apply(this, arguments);
+                };
+                XHR.prototype.send = function (body) {
+                    const started = (W.performance || performance).now();
+                    const url = this.__cdUrl || '';
+                    const method = this.__cdMethod || 'GET';
+                    const headers = this.__cdHeaders || {};
+
+                    if (url && classifyUrl(url).length > 0) {
+                        this.addEventListener('loadend', () => {
+                            try {
+                                const total = (W.performance || performance).now() - started;
+                                let text = null;
+                                try { text = (this.responseType === '' || this.responseType === 'text') ? this.responseText : null; } catch (e) { text = null; }
+                                const timing = { ttfb: total, total };
+                                recordResult('xhr', url, method, headers, text, this.status, timing);
+                                maybeRecordMetric(url, timing, text ? text.length : 0);
+
+                                // 출석 계열은 요청 본문까지 있어야 재현 가능
+                                if (classifyUrl(url).includes('attendance') && String(method).toUpperCase() !== 'GET') {
+                                    learnRecipe('attendance', {
+                                        url, method: String(method).toUpperCase(), headers,
+                                        body: typeof body === 'string' ? body : null
+                                    });
+                                }
+                            } catch (e) { /* 무시 */ }
+                        });
+                    }
+                    return origSend.apply(this, arguments);
+                };
+                XHR.prototype.__cdHooked = true;
+            }
+        } catch (e) {
+            console.warn('[케이브덕 매니저] XHR 후킹 실패:', e);
+        }
+    }
 
     // 기본 메모 목록 프리셋 제공
     const defaultMemos = [
@@ -54,11 +278,15 @@
 
     let config = { ...defaultConfig, ...GM_getValue(CONFIG_KEY, {}) };
     let memos = GM_getValue(MEMO_KEY, defaultMemos);
+    let metrics = GM_getValue(METRICS_KEY, []);                  // 응답 속도 실측 히스토리
+    let harvestedHandles = GM_getValue(HIDDEN_KEY, []);          // 케이브덕 숨김/차단 목록에서 수집한 핸들
     let stats = { total: 0, masked: 0, highlight: 0 };
     let memoSearchQuery = '';   // 메모 검색창 현재 입력값
     let chipRenderers = {};    // configKey별 칩 UI 재렌더 함수 저장소 (외부 함수에서 동기화 후 갱신용)
     let editingMemoId = null;  // 현재 "불러오기"로 수정 중인 메모 ID (null이면 신규 작성 모드)
     let updateTimeout = null;
+
+    learnedRecipes = GM_getValue(RECIPE_KEY, {}) || {};
 
     // 공식 케이브덕 전체 태그 사전 (탐지 정확도 보정을 위한 전역 데이터베이스)
     const CAVEDUCK_OFFICIAL_TAGS = [
@@ -132,7 +360,7 @@
         GM_setValue(MEMO_KEY, memos);
     }
 
-    GM_addStyle(`
+    const CD_STYLES = `
         /* 우측 중간에 고정되는 설정 토글 탭 (스케치 반영) */
         #cd-toggle-btn {
             position: fixed; top: 40%; right: 0; transform: translateY(-50%);
@@ -457,7 +685,82 @@
         .cd-status-dot-major { background: #ff4646; color: #ff4646; }
         .cd-status-dot-unknown { background: #888; color: #888; }
         @keyframes cd-status-pulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
-    `);
+
+        /* =========================================================
+           응답 속도 실측 그래프 (내 채팅 기준)
+           ========================================================= */
+        .cd-metric-box {
+            background: #16161c; border: 1px solid #2d2d3a; border-radius: 10px;
+            padding: 14px; margin-bottom: 12px;
+        }
+        .cd-metric-score-row { display: flex; align-items: flex-end; gap: 10px; margin-bottom: 4px; }
+        .cd-metric-score { font-size: 34px; font-weight: 800; line-height: 1; font-family: monospace; }
+        .cd-metric-score-label { font-size: 12px; color: #999; padding-bottom: 4px; }
+        .cd-metric-grade-good { color: #3ddc73; }
+        .cd-metric-grade-mid { color: #FFD700; }
+        .cd-metric-grade-bad { color: #ff4646; }
+        .cd-metric-note { font-size: 11px; color: #777; line-height: 1.5; margin-top: 8px; }
+
+        /* 막대 그래프 - canvas/JS 애니메이션 없이 div 높이만으로 구성 */
+        .cd-chart {
+            display: flex; align-items: flex-end; gap: 2px; height: 90px;
+            background: #101015; border: 1px solid #26262f; border-radius: 8px;
+            padding: 8px; margin-top: 10px; overflow: hidden;
+        }
+        .cd-chart-bar { flex: 1 1 auto; min-width: 2px; border-radius: 2px 2px 0 0; background: #3ddc73; }
+        .cd-chart-bar-mid { background: #FFD700; }
+        .cd-chart-bar-bad { background: #ff4646; }
+        .cd-chart-axis { display: flex; justify-content: space-between; font-size: 10px; color: #666; margin-top: 4px; }
+        .cd-metric-table { width: 100%; font-size: 12px; color: #bbb; margin-top: 10px; border-collapse: collapse; }
+        .cd-metric-table td { padding: 4px 0; border-bottom: 1px solid #22222b; }
+        .cd-metric-table td:last-child { text-align: right; color: #eee; font-family: monospace; }
+
+        /* =========================================================
+           진단 / API 로그 탭
+           ========================================================= */
+        .cd-diag-line {
+            font-family: monospace; font-size: 11px; line-height: 1.5;
+            padding: 6px 8px; border-bottom: 1px solid #22222b; color: #aaa;
+            word-break: break-all;
+        }
+        .cd-diag-line b { color: #FFD700; }
+        .cd-diag-ok { color: #3ddc73; }
+        .cd-diag-bad { color: #ff4646; }
+        .cd-diag-tag {
+            display: inline-block; font-size: 9.5px; padding: 1px 5px; border-radius: 4px;
+            background: rgba(79,172,254,0.15); color: #4facfe; margin-right: 4px;
+        }
+        .cd-step-list { font-size: 12px; line-height: 1.7; color: #bbb; margin-top: 10px; }
+        .cd-step-ok::before { content: '✅ '; }
+        .cd-step-fail::before { content: '❌ '; }
+        .cd-step-skip::before { content: '➖ '; }
+
+        /* 수집된 핸들 목록 */
+        .cd-harvest-box {
+            background: #101015; border: 1px solid #26262f; border-radius: 8px;
+            padding: 10px; margin-top: 8px; font-size: 11.5px; color: #aaa; line-height: 1.8;
+            max-height: 140px; overflow-y: auto; word-break: break-all;
+        }
+        .cd-harvest-pill {
+            display: inline-block; background: rgba(255,255,255,0.06); border: 1px solid #2f2f3a;
+            border-radius: 999px; padding: 2px 8px; margin: 2px; color: #ccc;
+        }
+    `;
+
+    // document-start 시점에는 <head>가 아직 없을 수 있으므로, 실패하면 DOM 준비 후 재시도한다.
+    let stylesInjected = false;
+    function injectStyles() {
+        if (stylesInjected) return;
+        try {
+            GM_addStyle(CD_STYLES);
+            stylesInjected = true;
+        } catch (e) {
+            document.addEventListener('DOMContentLoaded', () => {
+                try { GM_addStyle(CD_STYLES); stylesInjected = true; } catch (e2) { console.warn('[케이브덕 매니저] 스타일 주입 실패', e2); }
+            }, { once: true });
+        }
+    }
+    injectStyles();
 
     /* =========================================================
        3. UI 및 탭 기능 설계
@@ -494,8 +797,12 @@
                     채팅방
                 </button>
                 <button class="cd-tab-btn" data-tab="myinfo">
-                    <svg viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
-                    내정보
+                    <svg viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+                    서버상태
+                </button>
+                <button class="cd-tab-btn" data-tab="diag">
+                    <svg viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                    진단
                 </button>
             </div>
 
@@ -545,12 +852,25 @@
                         </div>
                         <span class="cd-help">일반/공식 제작자 모두 대상이며, 닉네임이 매칭되면 해당 제작자의 카드가 <b>계정명까지 완전히 안 보이게</b> 사라집니다.</span>
 
-                        <div class="cd-row" style="margin-top:10px;">
+                        <div class="cd-section-title" style="margin-top:18px;">케이브덕 숨김/차단 목록 가져오기</div>
+                        <div class="cd-row">
                             <input type="checkbox" id="cd-syncCaveduckHidden" ${config.syncCaveduckHidden ? 'checked' : ''}>
-                            <label for="cd-syncCaveduckHidden" style="font-size:12px;">케이브덕 자체 숨김/차단 목록 자동 동기화</label>
+                            <label for="cd-syncCaveduckHidden" style="font-size:12px;">숨김/차단 관리 창이 열리면 <b>자동으로</b> 목록 수집</label>
                         </div>
-                        <button type="button" class="cd-btn cd-btn-save" id="cd-sync-hidden-btn" style="width:100%; margin-top:8px; padding:7px;">🔄 지금 동기화하기</button>
-                        <span class="cd-help">케이브덕의 <b>"차단·숨김 관리"</b> 창을 먼저 열어두신 상태에서 이 버튼을 누르면, 그 목록에 있는 제작자들을 자동으로 페이지를 넘기며 긁어와 위 목록에 추가합니다. 체크박스를 켜두면 그 창이 열릴 때마다 자동으로 동기화를 시도합니다.</span>
+                        <div class="cd-row">
+                            <input type="checkbox" id="cd-autoPaginateSync" ${config.autoPaginateSync ? 'checked' : ''}>
+                            <label for="cd-autoPaginateSync" style="font-size:12px;">페이지도 스크립트가 자동으로 넘기기 (실험적)</label>
+                        </div>
+                        <span class="cd-help"><b>이 패널을 클릭할 필요가 없습니다.</b> 케이브덕의 "숨김/차단 관리" 창을 열고 목록을 눈으로 넘기기만 하면, 화면에 보이는 <b>@아이디</b>를 백그라운드에서 계속 주워 모읍니다. 창을 닫아도 수집분은 남습니다. (예전 버전은 이 패널의 버튼을 눌러야 했고, 그 클릭이 케이브덕 창을 닫아버려서 애초에 불가능한 구조였습니다.)</span>
+
+                        <div id="cd-harvest-status" style="font-size:11.5px; color:#888; margin-top:8px;"></div>
+                        <div class="cd-harvest-box" id="cd-harvest-box"></div>
+                        <div style="display:flex; gap:8px; margin-top:8px;">
+                            <button type="button" class="cd-btn cd-btn-save" id="cd-harvest-apply-btn" style="padding:7px; font-size:12px;">⬇ 수집분을 차단목록에 넣기</button>
+                            <button type="button" class="cd-btn cd-btn-close" id="cd-harvest-clear-btn" style="padding:7px; font-size:12px; flex:0 0 90px;">수집 비우기</button>
+                        </div>
+                        <button type="button" class="cd-btn cd-btn-close" id="cd-harvest-api-btn" style="width:100%; margin-top:8px; padding:7px; font-size:12px;">🛰 API로 전체 목록 직접 받아오기 (학습 필요)</button>
+                        <span class="cd-help">숨김/차단 관리 창을 <b>한 번이라도</b> 열면 스크립트가 케이브덕의 목록 API 주소를 학습합니다. 그 다음부터는 이 버튼으로 창을 열지 않고도 전체 목록을 한 번에 받아올 수 있습니다.</span>
                         <div id="cd-sync-hidden-result" style="font-size:11.5px; color:#888; margin-top:6px;"></div>
                     </div>
 
@@ -630,16 +950,58 @@
                     </div>
 
                     <button type="button" class="cd-btn cd-btn-save" id="cd-charinfo-preview-btn" style="width:100%; margin-top:12px;">📖 지금 캐릭터 정보 미리보기 (이 창 안에서 바로 확인)</button>
+                    <div class="cd-field" style="margin-top:10px;">
+                        <label style="font-size:12px;">자동 탐지가 실패하면 캐릭터 페이지 주소를 직접 넣어주세요</label>
+                        <input type="text" id="cd-charinfo-url-input" placeholder="https://caveduck.io/ko/characters/... 또는 UUID만">
+                    </div>
+                    <button type="button" class="cd-btn cd-btn-close" id="cd-charinfo-url-btn" style="width:100%; padding:8px; font-size:12.5px;">이 주소로 불러오기</button>
                     <div id="cd-charinfo-preview-body" style="margin-top:12px; font-size:12.5px;"></div>
+
+                    <div class="cd-section-title" style="margin-top:22px;">출석 도우미</div>
+                    <div style="font-size:12px; color:#999; line-height:1.6;">
+                        출석은 케이브덕이 어떤 요청을 보내는지 알아야 자동화할 수 있습니다. <b>딱 한 번만</b> 케이브덕 화면에서 직접 출석을 누르시면, 스크립트가 그 요청을 학습해 다음부터는 아래 버튼(또는 자동)으로 처리합니다.
+                    </div>
+                    <div id="cd-attend-status" style="font-size:11.5px; color:#888; margin-top:8px;"></div>
+                    <div style="display:flex; gap:8px; margin-top:8px;">
+                        <button type="button" class="cd-btn cd-btn-save" id="cd-attend-run-btn" style="padding:8px; font-size:12px;">✅ 지금 출석하기</button>
+                        <button type="button" class="cd-btn cd-btn-close" id="cd-attend-find-btn" style="padding:8px; font-size:12px;">화면에서 출석 버튼 찾기</button>
+                    </div>
+                    <div class="cd-row" style="margin-top:10px;">
+                        <input type="checkbox" id="cd-autoAttendance" ${config.autoAttendance ? 'checked' : ''}>
+                        <label for="cd-autoAttendance" style="font-size:12px;">학습된 출석 요청을 하루 1회 자동 실행</label>
+                    </div>
                 </div>
 
-                <!-- 4. 내정보 탭 -->
+                <!-- 4. 서버상태 탭 -->
                 <div id="cd-tab-myinfo" class="cd-tab-content">
-                    <div class="cd-panel-header">서버 알리미</div>
-                    <div style="font-size:12px; color:#888; line-height:1.6; margin-bottom:14px;">
-                        클로드와 제미니(구글 AI 스튜디오) 서버 상태를 실시간으로 한눈에 확인합니다.
+                    <div class="cd-panel-header">응답 체감 지표</div>
+                    <div style="font-size:12px; color:#888; line-height:1.6; margin-bottom:12px;">
+                        <b>지금 모델 상태가 좋은지</b>를 남의 상태페이지가 아니라 <b>내 채팅 응답을 직접 재서</b> 보여줍니다.
+                        첫 글자까지 걸린 시간(TTFB)과 초당 생성량을 매 응답마다 기록해 그래프로 누적합니다.
                     </div>
 
+                    <div class="cd-metric-box" id="cd-metric-box">
+                        <div class="cd-metric-score-row">
+                            <span class="cd-metric-score cd-metric-grade-mid" id="cd-metric-score">--</span>
+                            <span class="cd-metric-score-label">/ 100 체감 점수</span>
+                        </div>
+                        <div style="font-size:12px; color:#999;" id="cd-metric-summary">아직 측정된 응답이 없습니다.</div>
+                        <div class="cd-chart" id="cd-metric-chart"></div>
+                        <div class="cd-chart-axis"><span>오래된 응답</span><span>최근</span></div>
+                        <table class="cd-metric-table" id="cd-metric-table"></table>
+                        <div class="cd-metric-note">
+                            점수는 <b>내 과거 기록과 비교한 상대 점수</b>입니다. 케이브덕이 어떤 모델을 쓰는지는 외부에서 알 수 없고,
+                            모델 제공사도 "지금 품질 점수" 같은 수치를 공개하지 않기 때문에, 실제로 신뢰할 수 있는 방법은 이렇게 직접 재는 것뿐입니다.
+                        </div>
+                    </div>
+
+                    <button type="button" class="cd-btn cd-btn-close" id="cd-metric-reset-btn" style="width:100%; padding:8px; font-size:12px;">측정 기록 초기화</button>
+                    <div class="cd-row" style="margin-top:10px;">
+                        <input type="checkbox" id="cd-metricsEnabled" ${config.metricsEnabled !== false ? 'checked' : ''}>
+                        <label for="cd-metricsEnabled" style="font-size:12px;">응답 속도 측정 사용</label>
+                    </div>
+
+                    <div class="cd-section-title" style="margin-top:20px;">제공사 장애 공지</div>
                     <div class="cd-status-card" id="cd-status-claude">
                         <div class="cd-status-card-top">
                             <span class="cd-status-dot cd-status-dot-loading"></span>
@@ -651,15 +1013,30 @@
                     <div class="cd-status-card" id="cd-status-gemini">
                         <div class="cd-status-card-top">
                             <span class="cd-status-dot cd-status-dot-loading"></span>
-                            <span class="cd-status-name">Gemini (Google AI Studio)</span>
+                            <span class="cd-status-name">Gemini (Google Cloud AI)</span>
                         </div>
                         <div class="cd-status-desc">확인 중...</div>
                     </div>
 
                     <button type="button" class="cd-btn cd-btn-save" id="cd-status-refresh-btn" style="width:100%; margin-top:10px;">🔄 지금 다시 확인하기</button>
                     <div style="font-size:11px; color:#666; margin-top:10px; line-height:1.5;">
-                        출처: <a href="https://status.claude.com" target="_blank" style="color:#888;">status.claude.com</a> · <a href="https://aistudio.google.com/status" target="_blank" style="color:#888;">aistudio.google.com/status</a>
+                        출처: status.claude.com 공식 Statuspage API · status.cloud.google.com 장애 피드(Vertex AI / Generative AI 항목만 필터)
                     </div>
+                </div>
+
+                <!-- 5. 진단 탭 -->
+                <div id="cd-tab-diag" class="cd-tab-content">
+                    <div class="cd-panel-header">진단 / API 관찰 로그</div>
+                    <div style="font-size:12px; color:#888; line-height:1.6; margin-bottom:12px;">
+                        이 스크립트가 케이브덕 페이지에서 실제로 관찰한 요청 목록입니다.
+                        캐릭터 정보나 차단목록이 안 불러와질 때, 여기 나오는 주소를 알려주시면 정확한 엔드포인트로 고정할 수 있습니다.
+                    </div>
+                    <div style="display:flex; gap:8px; margin-bottom:10px;">
+                        <button type="button" class="cd-btn cd-btn-save" id="cd-diag-refresh-btn" style="padding:8px; font-size:12px;">🔄 로그 새로고침</button>
+                        <button type="button" class="cd-btn cd-btn-close" id="cd-diag-copy-btn" style="padding:8px; font-size:12px;">📋 로그 복사</button>
+                    </div>
+                    <div id="cd-diag-summary" style="font-size:11.5px; color:#999; line-height:1.7; margin-bottom:10px;"></div>
+                    <div id="cd-diag-log" style="border:1px solid #26262f; border-radius:8px; background:#101015; max-height:420px; overflow-y:auto;"></div>
                 </div>
 
                 <!-- 고정 하단 액션바 -->
@@ -697,7 +1074,28 @@
                 
                 button.classList.add('active');
                 document.getElementById(`cd-tab-${targetTab}`).classList.add('active');
+
+                // 탭을 열 때 그 탭이 보여줄 내용을 그 시점에 갱신
+                if (targetTab === 'myinfo') {
+                    renderMetrics();
+                    refreshServerStatus();
+                } else if (targetTab === 'diag') {
+                    renderDiagLog();
+                } else if (targetTab === 'chatroom') {
+                    renderAttendanceStatus();
+                } else if (targetTab === 'main') {
+                    renderHarvestBox();
+                }
             });
+        });
+
+        // 케이브덕 자체 모달(숨김/차단 관리 등)은 "바깥 클릭"을 감지하면 스스로 닫힌다.
+        // 우리 패널은 body 직속 자식이라, 패널을 클릭하는 순간 그 이벤트가 document까지
+        // 올라가서 케이브덕 모달의 외부클릭 핸들러를 깨우고 → 모달이 닫혀버렸다.
+        // (사용자가 "차단 창 열어두고 누르면 그냥 닫힘"이라고 한 현상의 직접 원인)
+        // 우리 패널 내부에서 발생한 포인터 이벤트는 document로 전파되지 않게 차단한다.
+        ['mousedown', 'pointerdown', 'touchstart', 'click'].forEach(type => {
+            panelContainer.addEventListener(type, (e) => { e.stopPropagation(); });
         });
 
         // 반투명 슬라이더 제어
@@ -839,8 +1237,55 @@
             config.syncCaveduckHidden = e.target.checked;
             GM_setValue(CONFIG_KEY, config);
         });
-        panelContainer.querySelector('#cd-sync-hidden-btn').addEventListener('click', () => {
-            syncBlockedCreatorsFromDialog(true);
+        panelContainer.querySelector('#cd-autoPaginateSync').addEventListener('change', (e) => {
+            config.autoPaginateSync = e.target.checked;
+            GM_setValue(CONFIG_KEY, config);
+        });
+        panelContainer.querySelector('#cd-harvest-apply-btn').addEventListener('click', () => {
+            applyHarvestedToBlockList(true);
+        });
+        panelContainer.querySelector('#cd-harvest-clear-btn').addEventListener('click', () => {
+            harvestedHandles = [];
+            GM_setValue(HIDDEN_KEY, harvestedHandles);
+            renderHarvestBox();
+        });
+        panelContainer.querySelector('#cd-harvest-api-btn').addEventListener('click', () => {
+            fetchHiddenListViaApi();
+        });
+        panelContainer.querySelector('#cd-metricsEnabled').addEventListener('change', (e) => {
+            config.metricsEnabled = e.target.checked;
+            GM_setValue(CONFIG_KEY, config);
+        });
+        panelContainer.querySelector('#cd-metric-reset-btn').addEventListener('click', () => {
+            metrics = [];
+            GM_setValue(METRICS_KEY, metrics);
+            renderMetrics();
+        });
+        panelContainer.querySelector('#cd-autoAttendance').addEventListener('change', (e) => {
+            config.autoAttendance = e.target.checked;
+            GM_setValue(CONFIG_KEY, config);
+            renderAttendanceStatus();
+        });
+        panelContainer.querySelector('#cd-attend-run-btn').addEventListener('click', () => {
+            runAttendance(true);
+        });
+        panelContainer.querySelector('#cd-attend-find-btn').addEventListener('click', () => {
+            findAndClickAttendanceButton();
+        });
+        panelContainer.querySelector('#cd-diag-refresh-btn').addEventListener('click', () => {
+            renderDiagLog();
+        });
+        panelContainer.querySelector('#cd-diag-copy-btn').addEventListener('click', () => {
+            fallbackCopy(buildDiagReport(), '진단 로그를 클립보드에 복사했습니다!');
+        });
+        panelContainer.querySelector('#cd-charinfo-url-btn').addEventListener('click', () => {
+            const raw = panelContainer.querySelector('#cd-charinfo-url-input').value.trim();
+            if (!raw) {
+                showFeedbackMessage('캐릭터 페이지 주소를 먼저 입력해주세요.');
+                return;
+            }
+            const previewBody = document.getElementById('cd-charinfo-preview-body');
+            loadCharInfo(previewBody, normalizeCharacterUrl(raw));
         });
 
         const memoForm = document.getElementById('cd-memo-editor');
@@ -953,8 +1398,13 @@
         // 캐릭터 정보 미리보기 버튼 - 매니저 창 안에서 직접 결과를 렌더링 (플로팅 패널이 안 보일 때의 대체 경로)
         panelContainer.querySelector('#cd-charinfo-preview-btn').addEventListener('click', () => {
             const previewBody = document.getElementById('cd-charinfo-preview-body');
-            loadCharInfoContent(previewBody);
+            loadCharInfo(previewBody);
         });
+
+        // 최초 렌더
+        renderHarvestBox();
+        renderMetrics();
+        renderAttendanceStatus();
     }
 
     function renderMemos() {
@@ -1158,16 +1608,30 @@
     // Claude(Anthropic)는 공식 Statuspage.io JSON API를 사용해 정확한 지표를 가져오고,
     // Gemini(Google AI Studio)는 공식 JSON API가 없어 상태 페이지 HTML을 최선을 다해 스캔한다.
 
-    function gmRequest(url) {
+    // GM_xmlhttpRequest 래퍼. 페이지의 CORS/CSP 제약을 받지 않고,
+    // 학습한 레시피(메서드/헤더/본문)를 그대로 재현할 수 있게 옵션을 받는다.
+    function gmRequest(url, opts) {
+        const o = opts || {};
         return new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
-                method: 'GET',
+            const req = {
+                method: o.method || 'GET',
                 url: url,
-                timeout: 10000,
+                timeout: o.timeout || 15000,
                 onload: (res) => resolve(res),
-                onerror: (err) => reject(err),
-                ontimeout: () => reject(new Error('timeout'))
-            });
+                onerror: (err) => reject(new Error('네트워크 오류')),
+                ontimeout: () => reject(new Error('시간 초과'))
+            };
+            if (o.headers && Object.keys(o.headers).length) {
+                // 브라우저가 직접 관리하는 헤더는 넘기면 거부되므로 제외
+                const forbidden = /^(host|connection|content-length|origin|referer|user-agent|cookie|sec-|accept-encoding)/i;
+                const safe = {};
+                for (const k in o.headers) {
+                    if (!forbidden.test(k)) safe[k] = o.headers[k];
+                }
+                req.headers = safe;
+            }
+            if (o.data != null) req.data = o.data;
+            GM_xmlhttpRequest(req);
         });
     }
 
@@ -1205,29 +1669,27 @@
         setStatusLoading(dot, desc);
 
         try {
-            // Google 쪽은 공식 JSON API가 공개되어 있지 않아, 상태 페이지 HTML을 긁어 텍스트 기반으로 최선 추정한다.
-            const res = await gmRequest('https://aistudio.google.com/status');
-            const html = res.responseText.toLowerCase();
+            // 이전 버전은 aistudio.google.com/status 의 HTML을 긁었는데, 그 주소는 로그인 기반
+            // SPA라서 실제 상태 문구가 HTML에 없다 → 판정이 사실상 무의미했다.
+            // Google Cloud 상태 페이지는 공개 JSON 장애 피드를 제공하므로 그것을 쓴다.
+            const res = await gmRequest('https://status.cloud.google.com/incidents.json');
+            const all = JSON.parse(res.responseText);
 
-            let indicator = 'none';
-            let description = '정상 운영 중으로 보입니다';
+            // Gemini/Vertex AI 관련 항목만, 그리고 아직 끝나지 않은 장애만 추린다.
+            const aiRe = /(vertex ai|generative ai|gemini|ai platform)/i;
+            const open = all.filter(inc => {
+                const name = (inc.service_name || '') + ' ' + (inc.external_desc || '');
+                if (!aiRe.test(name)) return false;
+                return !inc.end; // end가 없으면 진행 중
+            });
 
-            if (/(outage|major disruption|서비스 중단|장애)/.test(html)) {
-                indicator = 'major';
-                description = '장애/중단 신호가 감지되었습니다';
-            } else if (/(degraded|disruption|partial|지연|저하)/.test(html)) {
-                indicator = 'minor';
-                description = '일부 성능 저하 신호가 감지되었습니다';
-            } else if (/(operational|정상)/.test(html)) {
-                indicator = 'none';
-                description = '정상 운영 중';
+            if (open.length === 0) {
+                applyStatusIndicator(dot, desc, 'none', 'Vertex AI / Gemini 계열에 진행 중인 공개 장애가 없습니다');
             } else {
-                // 페이지 텍스트만으로 명확히 판별하지 못한 경우
-                indicator = 'unknown';
-                description = '상태 페이지 접속은 되었지만 지표를 명확히 읽지 못했습니다';
+                const worst = open.some(i => /high|critical/i.test(i.severity || '')) ? 'major' : 'minor';
+                const first = open[0];
+                applyStatusIndicator(dot, desc, worst, `${open.length}건 진행 중: ${(first.external_desc || '').slice(0, 80)}`);
             }
-
-            applyStatusIndicator(dot, desc, indicator, description);
         } catch (err) {
             setStatusError(dot, desc);
         }
@@ -1305,7 +1767,12 @@
         handle.addEventListener('click', () => {
             const opening = !panel.classList.contains('cd-charinfo-open');
             panel.classList.toggle('cd-charinfo-open');
-            if (opening) loadCharInfoContent();
+            if (opening) loadCharInfo();
+        });
+
+        // 이 패널의 클릭도 케이브덕 모달을 닫지 않도록 전파를 끊는다
+        ['mousedown', 'pointerdown', 'touchstart', 'click'].forEach(type => {
+            panel.addEventListener(type, (e) => { e.stopPropagation(); });
         });
 
         panel.querySelector('#cd-charinfo-close').addEventListener('click', () => {
@@ -1337,35 +1804,435 @@
         document.body.appendChild(panel);
     }
 
-    // 현재 talk UUID를 기준으로 캐릭터 ID를 추정한 뒤, 프로필 페이지를 fetch해서
-    // markdown-body 콘텐츠(세계관/코멘트 등)를 추출해 패널에 렌더링한다.
-    // targetBody를 생략하면 플로팅 사이드 패널(#cd-charinfo-body)에, 넘기면 그 요소 안에 렌더링한다
-    // (설정 매니저 창 안의 "미리보기" 버튼이 이 파라미터를 사용).
-    async function loadCharInfoContent(targetBody) {
-        const body = targetBody || document.getElementById('cd-charinfo-body');
-        if (!body) return;
+    // ===================== 캐릭터 정보 로더 (다중 전략) =====================
+    // 이전 버전이 실패한 이유:
+    //   케이브덕은 클라이언트 렌더링(SPA)이라, 캐릭터 페이지 주소로 HTML만 받아오면
+    //   본문이 비어 있는 껍데기가 온다. 그래서 .markdown-body 를 찾아도 0개가 나오고
+    //   "정보를 찾지 못했습니다"로 끝났다. 주소를 직접 넣어도 같은 이유로 실패한다.
+    // 그래서 아래 순서로 시도한다. 각 단계 결과는 화면에 그대로 보여준다.
+    //   1) 스니퍼 캐시 - 페이지가 이미 받아온 캐릭터 JSON을 재사용 (네트워크 0회, 가장 정확)
+    //   2) 동일 출처 iframe - 실제로 렌더될 때까지 기다렸다가 DOM에서 추출 (SPA 대응)
+    //   3) GM_xmlhttpRequest HTML - 서버 렌더 흔적 / Next.js 데이터 페이로드에서 추출
+    //   4) 수동 주소 입력
 
-        const talkMatch = location.pathname.match(/\/talk\/([a-f0-9-]{8,})/i);
-        const talkId = talkMatch ? talkMatch[1] : null;
-        const cacheKey = talkId ? `cd_char_url_${talkId}` : null;
+    const STEP_OK = 'ok', STEP_FAIL = 'fail', STEP_SKIP = 'skip';
 
-        // 1) 사용자가 이전에 수동으로 입력해둔 캐릭터 URL이 있으면 우선 사용
-        let charUrl = cacheKey ? GM_getValue(cacheKey, null) : null;
+    function normalizeCharacterUrl(raw) {
+        if (!raw) return null;
+        const val = String(raw).trim();
+        if (/^https?:\/\//i.test(val)) return val;
+        if (val.startsWith('/')) return location.origin + val;
+        // UUID나 ID만 넣은 경우
+        if (/^[a-z0-9-]{8,}$/i.test(val)) return `${location.origin}/ko/characters/${val}`;
+        return val;
+    }
 
-        // 2) window.__NEXT_DATA__ 안에서 캐릭터 관련 UUID를 추정 탐색 (Next.js SSR 데이터)
-        if (!charUrl) {
-            const foundId = findCharacterIdFromNextData();
-            if (foundId) {
-                charUrl = `https://caveduck.io/ko/characters/${foundId}`;
+    // 캐릭터 ID를 여러 경로로 추정한다.
+    function guessCharacterUrl() {
+        // (1) 지금 보고 있는 페이지 자체가 캐릭터 페이지인 경우
+        const selfMatch = location.pathname.match(/\/characters?\/([a-z0-9-]{8,})/i);
+        if (selfMatch) return location.origin + location.pathname;
+
+        // (2) 화면 안에 캐릭터 페이지로 가는 링크가 있는 경우 (채팅방 헤더 등)
+        const link = document.querySelector('a[href*="/character/"], a[href*="/characters/"]');
+        if (link) {
+            const href = link.getAttribute('href');
+            if (href) return normalizeCharacterUrl(href);
+        }
+
+        // (3) 스니퍼가 관찰한 응답 JSON 안의 character id
+        const fromCache = findCharacterIdInJsonCache();
+        if (fromCache) return `${location.origin}/ko/characters/${fromCache}`;
+
+        // (4) 페이지에 심어진 스크립트 데이터에서 정규식으로 추출
+        const fromScript = findCharacterIdInScripts();
+        if (fromScript) return `${location.origin}/ko/characters/${fromScript}`;
+
+        // (5) 구버전 경로: __NEXT_DATA__ 재귀 탐색
+        const fromNext = findCharacterIdFromNextData();
+        if (fromNext) return `${location.origin}/ko/characters/${fromNext}`;
+
+        return null;
+    }
+
+    function findCharacterIdInJsonCache() {
+        const idRe = /^[a-z0-9][a-z0-9-]{7,}$/i;
+        for (const entry of jsonCache) {
+            let found = null;
+            deepWalk(entry.json, (key, val) => {
+                if (found) return;
+                if (typeof val === 'string' && /^character[_-]?id$/i.test(key) && idRe.test(val)) found = val;
+            });
+            if (found) return found;
+        }
+        return null;
+    }
+
+    function findCharacterIdInScripts() {
+        try {
+            const scripts = Array.from(document.querySelectorAll('script'));
+            for (const s of scripts) {
+                const t = s.textContent;
+                if (!t || t.length < 20) continue;
+                const m = t.match(/character[_-]?id\\?["']?\s*[:=]\s*\\?["']([a-z0-9][a-z0-9-]{7,})\\?["']/i)
+                    || t.match(/\/characters?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+                if (m) return m[1];
+            }
+        } catch (e) { /* 무시 */ }
+        return null;
+    }
+
+    // 객체 트리를 재귀적으로 훑으며 (키, 값) 쌍마다 콜백을 호출
+    function deepWalk(obj, visit, depth) {
+        const d = depth || 0;
+        if (obj == null || d > 12) return;
+        if (Array.isArray(obj)) {
+            for (const item of obj) deepWalk(item, visit, d + 1);
+            return;
+        }
+        if (typeof obj !== 'object') return;
+        for (const k in obj) {
+            const v = obj[k];
+            visit(k, v, obj);
+            if (v && typeof v === 'object') deepWalk(v, visit, d + 1);
+        }
+    }
+
+    // 캐릭터 정보처럼 보이는 필드들에 사람이 읽을 이름을 붙인다.
+    const CHAR_FIELD_LABELS = [
+        [/^(name|character_name|char_name|title)$/i, '이름'],
+        [/(world|setting|background|lore|scenario|universe)/i, '세계관'],
+        [/(creator_?comment|comment|note)/i, '크리에이터 코멘트'],
+        [/(persona|personality|character_?info|definition|prompt|system)/i, '캐릭터 설정'],
+        [/(greeting|first_?mes|first_?message|opening|intro_?message)/i, '첫 메시지'],
+        [/(example|sample|dialog)/i, '대화 예시'],
+        [/(description|profile|summary|intro|detail)/i, '소개'],
+        [/^(tags?|categor(y|ies)|keywords?)$/i, '태그']
+    ];
+
+    function labelForField(key) {
+        for (const [re, label] of CHAR_FIELD_LABELS) {
+            if (re.test(key)) return label;
+        }
+        return null;
+    }
+
+    // 탭 노출 순서는 API의 키 순서가 아니라 "사람이 읽는 순서"로 고정한다.
+    // (API 응답 구조가 바뀌어도 탭 순서가 뒤죽박죽되지 않게)
+    const CHAR_LABEL_ORDER = ['이름', '소개', '세계관', '캐릭터 설정', '첫 메시지', '대화 예시', '크리에이터 코멘트', '태그'];
+
+    function labelRank(label) {
+        const idx = CHAR_LABEL_ORDER.indexOf(label);
+        return idx === -1 ? CHAR_LABEL_ORDER.length : idx;
+    }
+
+    // 스니퍼가 캐시한 JSON 응답들 중에서 "캐릭터 상세"처럼 보이는 객체를 찾아 섹션 목록으로 만든다.
+    function findCharacterDataInCache() {
+        let best = null;
+
+        for (const entry of jsonCache) {
+            if (!entry.tags.includes('character') && !entry.tags.includes('talk')) continue;
+
+            deepWalk(entry.json, (key, val) => {
+                if (!val || typeof val !== 'object' || Array.isArray(val)) return;
+
+                let hasName = false;
+                let longTextTotal = 0;
+                let labeledCount = 0;
+
+                for (const k in val) {
+                    const v = val[k];
+                    if (typeof v !== 'string') continue;
+                    if (/^(name|character_name|char_name|title)$/i.test(k) && v.trim().length > 0) hasName = true;
+                    if (v.length >= 40) {
+                        longTextTotal += v.length;
+                        if (labelForField(k)) labeledCount++;
+                    }
+                }
+
+                if (hasName && longTextTotal >= 60) {
+                    const score = longTextTotal + labeledCount * 500;
+                    if (!best || score > best.score) best = { score, obj: val, url: entry.url };
+                }
+            });
+        }
+
+        if (!best) return null;
+        return { sections: sectionsFromObject(best.obj), sourceUrl: best.url };
+    }
+
+    function sectionsFromObject(obj) {
+        const sections = [];
+        const seen = new Set();
+
+        const push = (label, text) => {
+            const clean = String(text).trim();
+            if (!clean || seen.has(label + clean.slice(0, 30))) return;
+            seen.add(label + clean.slice(0, 30));
+            sections.push({
+                label,
+                html: `<div style="white-space:pre-wrap; line-height:1.75;">${escapeHtml(clean)}</div>`
+            });
+        };
+
+        // 라벨이 붙는 필드를 우선 배치
+        const labeled = [];
+        const plain = [];
+        for (const k in obj) {
+            const v = obj[k];
+            if (typeof v === 'string') {
+                if (v.trim().length < 2) continue;
+                (labelForField(k) ? labeled : plain).push([k, v]);
+            } else if (Array.isArray(v) && v.length && v.every(x => typeof x === 'string')) {
+                (labelForField(k) ? labeled : plain).push([k, v.join(', ')]);
             }
         }
 
-        if (!charUrl) {
-            renderManualCharUrlPrompt(body, cacheKey);
-            return;
+        labeled
+            .sort((a, b) => labelRank(labelForField(a[0])) - labelRank(labelForField(b[0])))
+            .forEach(([k, v]) => push(labelForField(k), v));
+        // 라벨이 없어도 충분히 긴 텍스트면 원래 키 이름으로 보여준다 (놓치는 정보 방지)
+        plain.forEach(([k, v]) => { if (v.length >= 40) push(k, v); });
+
+        return sections;
+    }
+
+    // 현재 talk / 캐릭터를 기준으로 정보를 찾아 body 안에 렌더링한다.
+    // forcedUrl을 주면 그 주소만 사용한다.
+    async function loadCharInfo(targetBody, forcedUrl) {
+        const body = targetBody || document.getElementById('cd-charinfo-body');
+        if (!body) return;
+
+        const steps = [];
+        body.innerHTML = `<div class="cd-charinfo-loading">캐릭터 정보를 찾는 중...</div>`;
+
+        const talkMatch = location.pathname.match(/\/talk\/([a-z0-9-]{8,})/i);
+        const talkId = talkMatch ? talkMatch[1] : null;
+        const cacheKey = talkId ? `cd_char_url_${talkId}` : null;
+
+        // --- 1단계: 스니퍼 캐시 ---
+        if (!forcedUrl) {
+            const sniffed = findCharacterDataInCache();
+            if (sniffed && sniffed.sections.length) {
+                steps.push([STEP_OK, `페이지가 이미 받아온 응답에서 캐릭터 데이터를 찾았습니다 (${sniffed.sections.length}개 항목)`]);
+                renderCharInfoResult(body, sniffed.sections, steps, cacheKey);
+                return;
+            }
+            steps.push([STEP_FAIL, `관찰된 응답(${jsonCache.length}건) 중에 캐릭터 상세 데이터가 없었습니다`]);
+        } else {
+            steps.push([STEP_SKIP, '수동 주소가 지정되어 캐시 단계를 건너뜁니다']);
         }
 
-        await loadCharInfoContentWithUrl(charUrl, body, cacheKey);
+        // --- 주소 확정 ---
+        let charUrl = forcedUrl
+            || (cacheKey ? GM_getValue(cacheKey, null) : null)
+            || guessCharacterUrl();
+
+        if (!charUrl) {
+            steps.push([STEP_FAIL, '캐릭터 페이지 주소를 자동으로 찾지 못했습니다']);
+            renderCharInfoFailure(body, steps, cacheKey);
+            return;
+        }
+        steps.push([STEP_OK, `대상 주소: ${charUrl}`]);
+
+        // --- 2단계: 동일 출처 iframe에서 실제 렌더 결과 읽기 ---
+        const iframeResult = await loadCharViaIframe(charUrl);
+        if (iframeResult.blocks && iframeResult.blocks.length) {
+            steps.push([STEP_OK, `숨김 iframe 렌더링으로 ${iframeResult.blocks.length}개 블록을 읽었습니다`]);
+            if (cacheKey) GM_setValue(cacheKey, charUrl);
+            renderCharInfoResult(body, iframeResult.blocks, steps, cacheKey);
+            return;
+        }
+        steps.push([STEP_FAIL, `iframe 렌더링 실패: ${iframeResult.error || '내용 없음'}`]);
+
+        // --- 3단계: GM_xmlhttpRequest로 HTML 받아 파싱 ---
+        const htmlResult = await loadCharViaHttp(charUrl);
+        if (htmlResult.blocks && htmlResult.blocks.length) {
+            steps.push([STEP_OK, `HTML 파싱으로 ${htmlResult.blocks.length}개 블록을 얻었습니다 (${htmlResult.via})`]);
+            if (cacheKey) GM_setValue(cacheKey, charUrl);
+            renderCharInfoResult(body, htmlResult.blocks, steps, cacheKey);
+            return;
+        }
+        steps.push([STEP_FAIL, `HTML 파싱 실패: ${htmlResult.error || '내용 없음'}`]);
+
+        renderCharInfoFailure(body, steps, cacheKey);
+    }
+
+    // 동일 출처이므로 iframe 내부 DOM에 접근할 수 있다. 클라이언트 렌더가 끝날 때까지
+    // 0.5초 간격으로 최대 8초 폴링한다. (X-Frame-Options 등으로 막히면 error로 빠짐)
+    function loadCharViaIframe(url) {
+        return new Promise((resolve) => {
+            let settled = false;
+            const ifr = document.createElement('iframe');
+            ifr.setAttribute('aria-hidden', 'true');
+            ifr.style.cssText = 'position:fixed; left:-10000px; top:0; width:1100px; height:900px; border:0; visibility:hidden;';
+
+            let poll = null;
+            const finish = (val) => {
+                if (settled) return;
+                settled = true;
+                if (poll) clearInterval(poll);
+                try { ifr.remove(); } catch (e) { /* 무시 */ }
+                resolve(val);
+            };
+
+            ifr.addEventListener('load', () => {
+                let tries = 0;
+                poll = setInterval(() => {
+                    tries++;
+                    let doc = null;
+                    try { doc = ifr.contentDocument; } catch (e) {
+                        finish({ error: '동일 출처 접근이 차단되었습니다' });
+                        return;
+                    }
+                    if (!doc || !doc.body) {
+                        if (tries >= 16) finish({ error: '문서를 읽을 수 없습니다' });
+                        return;
+                    }
+
+                    const md = extractMarkdownBlocks(doc);
+                    if (md.length) { finish({ blocks: md }); return; }
+
+                    if (tries >= 16) {
+                        const prose = extractProseBlocks(doc);
+                        finish(prose.length ? { blocks: prose } : { error: '렌더가 끝난 뒤에도 본문을 찾지 못했습니다' });
+                    }
+                }, 500);
+            });
+
+            ifr.addEventListener('error', () => finish({ error: 'iframe 로드 오류' }));
+            setTimeout(() => finish({ error: '시간 초과(10초)' }), 10000);
+
+            document.body.appendChild(ifr);
+            ifr.src = url;
+        });
+    }
+
+    async function loadCharViaHttp(url) {
+        try {
+            const res = await gmRequest(url);
+            if (res.status && (res.status < 200 || res.status >= 400)) {
+                return { error: `응답 코드 ${res.status}` };
+            }
+            const text = res.responseText || '';
+            const doc = new DOMParser().parseFromString(text, 'text/html');
+
+            const md = extractMarkdownBlocks(doc);
+            if (md.length) return { blocks: md, via: 'markdown-body' };
+
+            // Next.js 데이터 페이로드에서 캐릭터 객체를 찾아본다
+            const fromPayload = extractCharFromHtmlPayload(text);
+            if (fromPayload && fromPayload.length) return { blocks: fromPayload, via: '페이지 내장 데이터' };
+
+            const prose = extractProseBlocks(doc);
+            if (prose.length) return { blocks: prose, via: '본문 휴리스틱' };
+
+            return { error: `HTML은 받았지만(${text.length}바이트) 본문이 비어 있습니다 — 클라이언트 렌더링 페이지` };
+        } catch (err) {
+            return { error: err && err.message ? err.message : String(err) };
+        }
+    }
+
+    // 서버가 내려준 HTML 안의 스크립트 데이터(__NEXT_DATA__ 또는 스트리밍 페이로드)에서
+    // 캐릭터 관련 긴 텍스트 필드를 추출한다.
+    function extractCharFromHtmlPayload(html) {
+        const sections = [];
+
+        // (1) __NEXT_DATA__ 정식 JSON
+        const nextMatch = html.match(/<script[^>]+id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i);
+        if (nextMatch) {
+            try {
+                const data = JSON.parse(nextMatch[1]);
+                let best = null;
+                deepWalk(data, (key, val) => {
+                    if (!val || typeof val !== 'object' || Array.isArray(val)) return;
+                    let hasName = false, total = 0;
+                    for (const k in val) {
+                        const v = val[k];
+                        if (typeof v !== 'string') continue;
+                        if (/^(name|title)$/i.test(k) && v.trim()) hasName = true;
+                        if (v.length >= 40) total += v.length;
+                    }
+                    if (hasName && total >= 60 && (!best || total > best.total)) best = { total, obj: val };
+                });
+                if (best) return sectionsFromObject(best.obj);
+            } catch (e) { /* 다음 방법으로 */ }
+        }
+
+        // (2) 스트리밍 페이로드: 이스케이프된 JSON 조각에서 알려진 키만 정규식으로 뽑아낸다
+        const unescaped = html.replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\u003c/gi, '<');
+        const keys = [
+            ['description', '소개'], ['world_view', '세계관'], ['worldview', '세계관'],
+            ['creator_comment', '크리에이터 코멘트'], ['character_info', '캐릭터 설정'],
+            ['greeting', '첫 메시지'], ['first_message', '첫 메시지'], ['persona', '캐릭터 설정']
+        ];
+        keys.forEach(([key, label]) => {
+            const re = new RegExp('"' + key + '"\\s*:\\s*"([^"]{40,6000})"', 'i');
+            const m = unescaped.match(re);
+            if (m) {
+                sections.push({
+                    label,
+                    html: `<div style="white-space:pre-wrap; line-height:1.75;">${escapeHtml(m[1])}</div>`
+                });
+            }
+        });
+
+        return sections;
+    }
+
+    // 클래스명에 의존하지 않는 최후의 수단: 충분히 긴 텍스트를 가진 말단 요소들을 본문으로 취급
+    function extractProseBlocks(doc) {
+        const candidates = [];
+        const all = doc.querySelectorAll('div, section, article, p, span');
+        for (const el of all) {
+            const text = (el.textContent || '').trim();
+            if (text.length < 150) continue;
+            // 자식 요소가 많은 레이아웃 컨테이너는 제외 (본문이 아니라 페이지 전체일 가능성)
+            if (el.querySelectorAll('div, section, article').length > 6) continue;
+            candidates.push({ el, len: text.length });
+        }
+
+        // 서로 포함관계인 후보는 가장 안쪽만 남긴다
+        const kept = candidates.filter(c => !candidates.some(o => o !== c && c.el.contains(o.el)));
+        kept.sort((a, b) => b.len - a.len);
+
+        return kept.slice(0, 6).map((c, i) => ({
+            label: `본문 ${i + 1}`,
+            html: `<div style="white-space:pre-wrap; line-height:1.75;">${escapeHtml((c.el.textContent || '').trim())}</div>`
+        }));
+    }
+
+    function renderStepsHtml(steps) {
+        const lines = steps.map(([kind, msg]) => {
+            const cls = kind === STEP_OK ? 'cd-step-ok' : (kind === STEP_FAIL ? 'cd-step-fail' : 'cd-step-skip');
+            return `<div class="${cls}">${escapeHtml(msg)}</div>`;
+        }).join('');
+        return `
+            <details style="margin-top:14px;">
+                <summary style="cursor:pointer; font-size:12px; color:#888;">🔍 어떻게 찾았는지 보기 (진단)</summary>
+                <div class="cd-step-list">${lines}</div>
+            </details>
+        `;
+    }
+
+    function renderCharInfoResult(body, sections, steps, cacheKey) {
+        renderCharInfoTabs(body, sections);
+        const diag = document.createElement('div');
+        diag.innerHTML = renderStepsHtml(steps);
+        body.appendChild(diag);
+    }
+
+    function renderCharInfoFailure(body, steps, cacheKey) {
+        body.innerHTML = `
+            <div class="cd-charinfo-empty">
+                캐릭터 정보를 가져오지 못했습니다.<br>
+                아래 진단을 펼쳐보면 어느 단계에서 막혔는지 확인할 수 있고,
+                <b>진단 탭</b>의 API 로그를 복사해 알려주시면 정확한 주소로 고정할 수 있습니다.
+            </div>
+            ${renderStepsHtml(steps)}
+            ${renderManualLinkFooter(cacheKey)}
+        `;
+        attachManualLinkFooterEvents(body, cacheKey);
     }
 
     // window.__NEXT_DATA__ (Next.js 하이드레이션 데이터)를 재귀 탐색해서
@@ -1447,20 +2314,6 @@
         });
     }
 
-    function renderManualCharUrlPrompt(body, cacheKey) {
-        body.innerHTML = `
-            <div class="cd-charinfo-empty">
-                이 캐릭터의 프로필 페이지를 자동으로 찾지 못했어요.<br>
-                캐릭터 프로필 페이지 링크를 한 번만 입력해주시면, 이 채팅방에서는 계속 기억해둘게요.
-            </div>
-            <div class="cd-field" style="margin-top:10px;">
-                <input type="text" id="cd-charinfo-manual-input" placeholder="예: https://caveduck.io/ko/characters/xxxxxxxx-xxxx-...">
-            </div>
-            <button type="button" class="cd-btn cd-btn-save" id="cd-charinfo-manual-submit" style="width:100%; margin-top:8px;">이 링크로 불러오기</button>
-        `;
-        attachManualLinkFooterEvents(body, cacheKey);
-    }
-
     function renderManualLinkFooter(cacheKey) {
         return `
             <div class="cd-field" style="margin-top:10px;">
@@ -1473,162 +2326,512 @@
     function attachManualLinkFooterEvents(body, cacheKey) {
         const input = body.querySelector('#cd-charinfo-manual-input');
         const submitBtn = body.querySelector('#cd-charinfo-manual-submit');
-        if (!submitBtn) return;
+        if (!submitBtn || !input) return;
 
         submitBtn.addEventListener('click', () => {
-            const val = input.value.trim();
+            const val = normalizeCharacterUrl(input.value.trim());
             if (!val) return;
             if (cacheKey) GM_setValue(cacheKey, val);
-            loadCharInfoContentWithUrl(val, body, cacheKey);
+            loadCharInfo(body, val);
         });
     }
 
-    // 실제 fetch 실행부. GM_xmlhttpRequest를 사용해 페이지 자체의 CORS/CSP 제약을 우회한다.
-    // (일반 fetch()는 Tampermonkey의 격리된 실행 컨텍스트에서 같은 도메인이라도
-    //  "Failed to fetch"로 막히는 경우가 있어 GM_xmlhttpRequest가 훨씬 안정적)
-    async function loadCharInfoContentWithUrl(charUrl, body, cacheKey) {
-        body.innerHTML = `<div class="cd-charinfo-loading">캐릭터 정보를 불러오는 중...</div>`;
-        try {
-            const res = await gmRequest(charUrl);
-            if (res.status && (res.status < 200 || res.status >= 400)) {
-                throw new Error('응답 코드 ' + res.status);
-            }
-            const doc = new DOMParser().parseFromString(res.responseText, 'text/html');
-            const blocks = extractMarkdownBlocks(doc);
-            if (blocks.length === 0) {
-                body.innerHTML = `<div class="cd-charinfo-empty">이 링크에서 세계관/코멘트 정보를 찾지 못했습니다.</div>` + renderManualLinkFooter(cacheKey);
-                attachManualLinkFooterEvents(body, cacheKey);
-                return;
-            }
-            renderCharInfoTabs(body, blocks);
-
-            // 성공했으므로 다음에도 재사용할 수 있도록 캐싱
-            if (cacheKey) GM_setValue(cacheKey, charUrl);
-        } catch (err) {
-            body.innerHTML = `<div class="cd-charinfo-empty">불러오지 못했습니다. (${escapeHtml(err.message || String(err))})</div>` + renderManualLinkFooter(cacheKey);
-            attachManualLinkFooterEvents(body, cacheKey);
-        }
-    }
-
-    // ===================== 케이브덕 자체 숨김/차단 목록 동기화 =====================
+    // ===================== 케이브덕 숨김/차단 목록 수집 =====================
+    // 이전 버전의 구조적 실패 원인 2가지:
+    //  (1) 다이얼로그를 [role="dialog"] + 정확한 클래스명으로 찾았다. 케이브덕 모달이
+    //      그 구조가 아니면 "창이 열려있지 않습니다"만 나오고 아무것도 못 했다.
+    //  (2) 수집을 시작하려면 우리 패널의 버튼을 눌러야 했는데, 그 클릭이 케이브덕 모달의
+    //      "바깥 클릭" 판정에 걸려서 모달이 닫혔다. 즉 원리적으로 성립할 수 없는 흐름이었다.
+    //
+    // 새 방식: 버튼을 누를 필요가 없다. 모달이 화면에 있는 동안 DOM 변화를 감시하면서
+    // 화면에 보이는 @아이디를 계속 주워 저장소에 누적한다. 사용자는 목록만 넘겨보면 된다.
     let syncInProgress = false;
-    let autoSyncDialogSeen = false;
+    let lastHarvestSignature = '';
 
     function sleep(ms) {
         return new Promise(resolve => setTimeout(resolve, ms));
     }
 
-    // "차단·숨김 관리" 다이얼로그를 화면에서 탐색 (숨김/차단 탭 버튼이 함께 있는 role=dialog)
-    function findCaveduckHiddenDialog() {
-        const dialogs = document.querySelectorAll('[role="dialog"]');
-        for (const d of dialogs) {
-            const btnTexts = Array.from(d.querySelectorAll('button')).map(b => b.textContent.trim());
-            if (btnTexts.includes('숨김') && btnTexts.includes('차단')) return d;
+    function normalizeHandle(raw) {
+        return String(raw || '').trim().replace(/^@+/, '').toLowerCase();
+    }
+
+    // 이 탐색은 DOM 변화마다 호출되므로 결과를 메모이즈한다.
+    // body 직속 자식 수 / 다이얼로그 수가 그대로면 이전 결과를 그대로 재사용해서
+    // getComputedStyle·innerText 같은 레이아웃 유발 연산을 매번 반복하지 않는다.
+    // (React 포털 모달은 body 자식으로 붙기 때문에 이 값이 신뢰할 수 있는 변화 신호가 된다)
+    let hiddenContainerCache = { key: null, el: null };
+
+    function hiddenScanKey() {
+        if (!document.body) return 'none';
+        return document.body.children.length + ':' + document.querySelectorAll('[role="dialog"],[aria-modal="true"]').length;
+    }
+
+    // 숨김/차단 관리 UI로 보이는 컨테이너를 클래스명 없이 찾는다.
+    // 판단 근거: "숨김"과 "차단" 두 탭 텍스트가 함께 있고, 해제 버튼 또는 @아이디가 보인다.
+    function findHiddenListContainer() {
+        const key = hiddenScanKey();
+        if (hiddenContainerCache.key === key) {
+            const cached = hiddenContainerCache.el;
+            if (!cached || (document.body && document.body.contains(cached))) return cached;
+        }
+
+        const found = scanForHiddenListContainer();
+        hiddenContainerCache = { key, el: found };
+        return found;
+    }
+
+    function scanForHiddenListContainer() {
+        const pools = [];
+        document.querySelectorAll('[role="dialog"], [aria-modal="true"]').forEach(el => pools.push(el));
+
+        // role 속성이 없는 커스텀 모달도 잡기 위해, 화면에 떠 있는 fixed 요소들을 후보에 추가
+        if (pools.length === 0) {
+            document.querySelectorAll('body > div, body > div > div').forEach(el => {
+                try {
+                    const cs = getComputedStyle(el);
+                    if (cs.position === 'fixed' && el.offsetHeight > 200) pools.push(el);
+                } catch (e) { /* 무시 */ }
+            });
+        }
+
+        for (const el of pools) {
+            if (el.closest('#cd-panel-container, #cd-charinfo-panel')) continue;
+            const text = el.innerText || '';
+            const hasTabs = text.includes('숨김') && text.includes('차단');
+            const releaseCount = (text.match(/해제/g) || []).length;
+            const handleCount = (text.match(/@[A-Za-z0-9._-]{2,}/g) || []).length;
+            if (hasTabs && (releaseCount >= 1 || handleCount >= 1)) return el;
         }
         return null;
     }
 
-    function collectUsernamesFromCurrentPage(dialog) {
-        return Array.from(dialog.querySelectorAll('ul > li span.truncate.text-base.font-medium'))
-            .map(el => el.textContent.trim())
-            .filter(Boolean);
+    // 컨테이너 안의 @아이디를 정규식으로 전부 긁는다.
+    // 클래스명에 의존하지 않으므로 케이브덕이 마크업을 바꿔도 계속 동작한다.
+    function collectHandlesFromContainer(container) {
+        const text = container.innerText || '';
+        const found = text.match(/@[A-Za-z0-9._-]{2,}/g) || [];
+        return found.map(normalizeHandle).filter(Boolean);
     }
 
-    // 리스트(ul) 바로 다음 형제 요소에 있는 페이지네이션에서 "다음 페이지" 버튼(마지막 버튼)을 찾는다.
-    // 마지막 페이지에서는 invisible 클래스가 붙어 비활성 상태가 됨.
-    function getNextPageButton(dialog) {
-        const list = dialog.querySelector('ul');
-        const paginationRow = list ? list.nextElementSibling : null;
-        if (!paginationRow) return null;
-        const buttons = Array.from(paginationRow.querySelectorAll('button'));
-        const nextBtn = buttons[buttons.length - 1];
-        if (!nextBtn || nextBtn.classList.contains('invisible')) return null;
-        return nextBtn;
+    // 화면에 모달이 보이는 동안 계속 호출되는 수동 수집기. 새로 발견된 것만 저장한다.
+    function harvestHiddenListPassively() {
+        const container = findHiddenListContainer();
+        const statusEl = document.getElementById('cd-harvest-status');
+        if (!container) return false;
+
+        const handles = collectHandlesFromContainer(container);
+        if (handles.length === 0) return false;
+
+        const signature = handles.join('|');
+        if (signature === lastHarvestSignature) return false; // 같은 화면 반복 처리 방지
+        lastHarvestSignature = signature;
+
+        const existing = new Set(harvestedHandles);
+        let added = 0;
+        handles.forEach(h => {
+            if (!existing.has(h)) {
+                existing.add(h);
+                harvestedHandles.push(h);
+                added++;
+            }
+        });
+
+        if (added > 0) {
+            GM_setValue(HIDDEN_KEY, harvestedHandles);
+            renderHarvestBox();
+            if (statusEl) statusEl.textContent = `방금 ${added}명 추가 수집 (누적 ${harvestedHandles.length}명)`;
+        }
+
+        // 자동 페이지 넘기기를 켠 경우에만 페이지네이션을 스크립트가 조작
+        if (config.autoPaginateSync && !syncInProgress) {
+            autoPaginateHiddenList(container);
+        }
+        return added > 0;
     }
 
-    async function collectFromAllPages(dialog, collectedSet) {
-        let guard = 0;
-        while (guard < 30) {
-            guard++;
-            collectUsernamesFromCurrentPage(dialog).forEach(u => collectedSet.add(u));
-            const nextBtn = getNextPageButton(dialog);
-            if (!nextBtn) break;
-            nextBtn.click();
-            await sleep(500);
+    // 컨테이너 안에서 "다음 페이지" 성격의 버튼을 찾는다 (숫자/화살표 버튼 중 마지막).
+    function findNextPageButton(container) {
+        const buttons = Array.from(container.querySelectorAll('button, [role="button"]'));
+        // aria-label에 next/다음이 있는 것 우선
+        const labeled = buttons.find(b => /next|다음/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')));
+        if (labeled && !labeled.disabled && !labeled.classList.contains('invisible')) return labeled;
+
+        // 페이지네이션 행 추정: 숫자만 들어있는 버튼이 2개 이상 있는 부모
+        const numeric = buttons.filter(b => /^\d+$/.test((b.textContent || '').trim()));
+        if (numeric.length >= 2) {
+            const row = numeric[0].parentElement;
+            if (row) {
+                const rowButtons = Array.from(row.querySelectorAll('button'));
+                const last = rowButtons[rowButtons.length - 1];
+                if (last && !last.disabled && !last.classList.contains('invisible')) return last;
+            }
+        }
+        return null;
+    }
+
+    async function autoPaginateHiddenList(container) {
+        if (syncInProgress) return;
+        syncInProgress = true;
+        try {
+            for (let i = 0; i < 25; i++) {
+                const nextBtn = findNextPageButton(container);
+                if (!nextBtn) break;
+                nextBtn.click();          // 모달 내부 클릭이므로 모달이 닫히지 않는다
+                await sleep(600);
+                if (!document.body.contains(container)) break;
+                lastHarvestSignature = ''; // 새 페이지는 다시 수집 대상
+                harvestOnce(container);
+            }
+        } catch (e) {
+            /* 페이지네이션 구조가 다르면 조용히 포기하고 수동 수집만 유지 */
+        } finally {
+            syncInProgress = false;
         }
     }
 
-    // manualTrigger=true면 버튼 클릭으로 인한 동기화(결과 메시지를 관리 패널에 표시),
-    // false면 자동 감지에 의한 조용한 백그라운드 동기화.
-    async function syncBlockedCreatorsFromDialog(manualTrigger) {
+    function harvestOnce(container) {
+        const handles = collectHandlesFromContainer(container);
+        const existing = new Set(harvestedHandles);
+        let added = 0;
+        handles.forEach(h => {
+            if (!existing.has(h)) { existing.add(h); harvestedHandles.push(h); added++; }
+        });
+        if (added > 0) {
+            GM_setValue(HIDDEN_KEY, harvestedHandles);
+            renderHarvestBox();
+        }
+        return added;
+    }
+
+    function renderHarvestBox() {
+        const box = document.getElementById('cd-harvest-box');
+        const statusEl = document.getElementById('cd-harvest-status');
+        if (!box) return;
+
+        if (harvestedHandles.length === 0) {
+            box.innerHTML = `<span style="color:#666;">아직 수집된 항목이 없습니다. 케이브덕 우측 상단 메뉴에서 "숨김/차단 관리"를 열고 목록을 넘겨보세요.</span>`;
+        } else {
+            box.innerHTML = harvestedHandles
+                .map(h => `<span class="cd-harvest-pill">@${escapeHtml(h)}</span>`)
+                .join('');
+        }
+        if (statusEl && !statusEl.textContent) {
+            statusEl.textContent = `누적 수집: ${harvestedHandles.length}명`;
+        } else if (statusEl) {
+            statusEl.textContent = statusEl.textContent.replace(/누적 \d+명/, `누적 ${harvestedHandles.length}명`);
+        }
+    }
+
+    // 수집분을 실제 차단 목록(config.blockedCreators)으로 옮긴다.
+    function applyHarvestedToBlockList(notify) {
+        const existing = config.blockedCreators.split(',').map(s => s.trim()).filter(Boolean);
+        const existingSet = new Set(existing.map(normalizeHandle));
+        let added = 0;
+
+        harvestedHandles.forEach(h => {
+            if (!existingSet.has(h)) {
+                existing.push(h);
+                existingSet.add(h);
+                added++;
+            }
+        });
+
+        config.blockedCreators = existing.join(', ');
+        GM_setValue(CONFIG_KEY, config);
+        if (chipRenderers['blockedCreators']) chipRenderers['blockedCreators']();
+        applyAll();
+
         const resultEl = document.getElementById('cd-sync-hidden-result');
+        if (resultEl) {
+            resultEl.textContent = added > 0
+                ? `✅ ${added}명을 차단 목록에 추가했습니다. (수집분 ${harvestedHandles.length}명 중)`
+                : `✅ 수집분 ${harvestedHandles.length}명은 모두 이미 차단 목록에 있습니다.`;
+        }
+        if (notify) showFeedbackMessage(`차단 목록에 ${added}명 추가`);
+        return added;
+    }
 
-        if (syncInProgress) return;
+    // 학습된 목록 API가 있으면 모달을 열지 않고 전체 목록을 직접 받아온다.
+    async function fetchHiddenListViaApi() {
+        const resultEl = document.getElementById('cd-sync-hidden-result');
+        const recipe = learnedRecipes.hiddenList;
 
-        const dialog = findCaveduckHiddenDialog();
-        if (!dialog) {
-            if (manualTrigger && resultEl) {
-                resultEl.textContent = '⚠️ "차단·숨김 관리" 창이 열려있지 않습니다. 케이브덕 메뉴에서 먼저 열어주세요.';
+        if (!recipe || !recipe.url) {
+            if (resultEl) {
+                resultEl.textContent = '⚠️ 아직 목록 API를 학습하지 못했습니다. 케이브덕에서 "숨김/차단 관리"를 한 번 열어주시면 그때 주소를 학습합니다.';
             }
             return;
         }
 
-        syncInProgress = true;
-        if (manualTrigger && resultEl) resultEl.textContent = '동기화 중... (페이지를 자동으로 넘기며 목록을 확인합니다)';
+        if (resultEl) resultEl.textContent = '학습된 API로 목록을 받아오는 중...';
+
+        const collected = new Set(harvestedHandles);
+        let pages = 0;
 
         try {
-            const collected = new Set();
+            for (let page = 1; page <= 20; page++) {
+                const url = buildPagedUrl(recipe.url, page);
+                const res = await gmRequest(url, { method: recipe.method || 'GET', headers: recipe.headers });
+                if (!res || res.status < 200 || res.status >= 400) break;
 
-            // 현재 활성 탭(숨김 또는 차단) 기준으로 전체 페이지 수집
-            await collectFromAllPages(dialog, collected);
+                let json = null;
+                try { json = JSON.parse(res.responseText); } catch (e) { break; }
 
-            // 반대 탭도 존재하면 전환해서 마저 수집한 뒤 원래 탭으로 복귀
-            const tabButtons = Array.from(dialog.querySelectorAll('button')).filter(b => ['숨김', '차단'].includes(b.textContent.trim()));
-            if (tabButtons.length === 2) {
-                const originallyActiveIdx = tabButtons.findIndex(b => b.className.includes('border-primary'));
-                const otherBtn = tabButtons[originallyActiveIdx === 0 ? 1 : 0];
-                if (otherBtn) {
-                    otherBtn.click();
-                    await sleep(500);
-                    await collectFromAllPages(dialog, collected);
-                    // 원래 탭으로 복귀
-                    if (originallyActiveIdx >= 0) {
-                        tabButtons[originallyActiveIdx].click();
-                        await sleep(300);
-                    }
-                }
+                const before = collected.size;
+                harvestHandlesFromJson(json, collected);
+                pages++;
+                if (collected.size === before) break; // 더 이상 새 항목이 없으면 종료
             }
 
-            // 기존 목록과 병합 (중복 제외)
-            const existingList = config.blockedCreators.split(',').map(s => s.trim()).filter(Boolean);
-            const existingSet = new Set(existingList.map(s => s.toLowerCase()));
-            let addedCount = 0;
-
-            collected.forEach(username => {
-                if (!existingSet.has(username.toLowerCase())) {
-                    existingList.push(username);
-                    existingSet.add(username.toLowerCase());
-                    addedCount++;
-                }
-            });
-
-            config.blockedCreators = existingList.join(', ');
-            GM_setValue(CONFIG_KEY, config);
-
-            if (chipRenderers['blockedCreators']) chipRenderers['blockedCreators']();
-            applyAll();
+            harvestedHandles = Array.from(collected);
+            GM_setValue(HIDDEN_KEY, harvestedHandles);
+            renderHarvestBox();
 
             if (resultEl) {
-                resultEl.textContent = addedCount > 0
-                    ? `✅ 총 ${collected.size}명 중 ${addedCount}명을 새로 추가했습니다.`
-                    : `✅ 확인 완료 — 새로 추가할 제작자가 없습니다 (총 ${collected.size}명 모두 이미 등록됨).`;
+                resultEl.textContent = `🛰 API 응답 ${pages}페이지에서 총 ${harvestedHandles.length}명을 확보했습니다. 아래 "수집분을 차단목록에 넣기"를 눌러 적용하세요.`;
             }
-            if (manualTrigger) showFeedbackMessage(`케이브덕 숨김/차단 목록 동기화 완료 (+${addedCount}명)`);
         } catch (err) {
-            if (resultEl) resultEl.textContent = '⚠️ 동기화 중 오류가 발생했습니다: ' + (err.message || String(err));
-        } finally {
-            syncInProgress = false;
+            if (resultEl) resultEl.textContent = '⚠️ API 요청 실패: ' + (err && err.message ? err.message : String(err));
         }
+    }
+
+    function buildPagedUrl(baseUrl, page) {
+        try {
+            const u = new URL(baseUrl, location.origin);
+            if (u.searchParams.has('page')) u.searchParams.set('page', String(page));
+            else if (u.searchParams.has('offset')) u.searchParams.set('offset', String((page - 1) * 20));
+            else u.searchParams.set('page', String(page));
+            return u.toString();
+        } catch (e) {
+            return baseUrl;
+        }
+    }
+
+    // 응답 JSON 어디에 있든 사용자명/핸들처럼 보이는 값을 모은다.
+    function harvestHandlesFromJson(json, collectedSet) {
+        deepWalk(json, (key, val) => {
+            if (typeof val !== 'string') return;
+            if (!/^(username|user_name|handle|slug|nickname|creator_?name|display_?name|id)$/i.test(key)) return;
+            const norm = normalizeHandle(val);
+            if (norm && norm.length >= 2 && /^[a-z0-9._-]+$/i.test(norm)) collectedSet.add(norm);
+        });
+    }
+
+    // ===================== 응답 속도 실측 (모델 체감 상태) =====================
+    // 케이브덕이 어떤 모델을 쓰는지, 그 모델의 "현재 품질 점수"는 외부에 공개되지 않는다.
+    // (Anthropic/Google 모두 장애 여부만 공개하고 품질 수치는 제공하지 않는다.)
+    // 그래서 실제로 신뢰할 수 있는 지표는 "내 요청이 지금 얼마나 빨리 돌아오는가"뿐이다.
+    // 스니퍼가 채팅 응답 요청의 TTFB(첫 응답까지)와 초당 생성량을 매번 기록한다.
+    let metricsRenderTimer = null;
+
+    function scheduleMetricsRender() {
+        if (metricsRenderTimer) clearTimeout(metricsRenderTimer);
+        metricsRenderTimer = setTimeout(renderMetrics, 400);
+    }
+
+    function median(arr) {
+        if (!arr.length) return 0;
+        const s = arr.slice().sort((a, b) => a - b);
+        const mid = Math.floor(s.length / 2);
+        return s.length % 2 ? s[mid] : Math.round((s[mid - 1] + s[mid]) / 2);
+    }
+
+    function renderMetrics() {
+        const chart = document.getElementById('cd-metric-chart');
+        const scoreEl = document.getElementById('cd-metric-score');
+        const summaryEl = document.getElementById('cd-metric-summary');
+        const tableEl = document.getElementById('cd-metric-table');
+        if (!chart || !scoreEl) return;
+
+        if (metrics.length === 0) {
+            chart.innerHTML = '';
+            scoreEl.textContent = '--';
+            scoreEl.className = 'cd-metric-score cd-metric-grade-mid';
+            if (summaryEl) summaryEl.textContent = '아직 측정된 응답이 없습니다. 채팅을 한 번 주고받으면 기록이 쌓입니다.';
+            if (tableEl) tableEl.innerHTML = '';
+            return;
+        }
+
+        const recent = metrics.slice(-40);
+        const ttfbs = metrics.map(m => m.ttfb);
+        const baselineTtfb = median(ttfbs);
+        const recentTtfb = median(recent.slice(-5).map(m => m.ttfb));
+        const cpsList = metrics.map(m => m.cps).filter(v => v > 0);
+        const baselineCps = median(cpsList);
+        const recentCps = median(recent.slice(-5).map(m => m.cps).filter(v => v > 0));
+
+        // 점수: 내 과거 중간값 대비 최근 5회가 얼마나 빠른지 (100 = 평소와 동일, 그 이상이면 평소보다 빠름)
+        let score = 50;
+        if (baselineTtfb > 0 && recentTtfb > 0) {
+            const ratio = baselineTtfb / recentTtfb;   // 1보다 크면 평소보다 빠름
+            score = Math.max(0, Math.min(100, Math.round(50 * ratio + (recentCps && baselineCps ? 25 * (recentCps / baselineCps) : 25))));
+        }
+
+        const gradeClass = score >= 70 ? 'cd-metric-grade-good' : (score >= 45 ? 'cd-metric-grade-mid' : 'cd-metric-grade-bad');
+        scoreEl.textContent = String(score);
+        scoreEl.className = 'cd-metric-score ' + gradeClass;
+
+        if (summaryEl) {
+            const verdict = score >= 70 ? '평소보다 빠릿합니다' : (score >= 45 ? '평소와 비슷합니다' : '평소보다 느립니다');
+            summaryEl.innerHTML = `최근 응답 첫 반응 <b>${recentTtfb}ms</b> · 내 평소 중간값 <b>${baselineTtfb}ms</b> → <b>${verdict}</b>`;
+        }
+
+        // 막대 그래프: TTFB가 낮을수록 높은 막대(=좋음)로 그린다
+        const maxTtfb = Math.max.apply(null, recent.map(m => m.ttfb)) || 1;
+        chart.innerHTML = recent.map(m => {
+            const goodness = 1 - (m.ttfb / maxTtfb);          // 0~1
+            const h = Math.max(6, Math.round(goodness * 100)); // 퍼센트 높이
+            const cls = goodness > 0.6 ? '' : (goodness > 0.3 ? ' cd-chart-bar-mid' : ' cd-chart-bar-bad');
+            const when = new Date(m.ts).toLocaleTimeString();
+            return `<div class="cd-chart-bar${cls}" style="height:${h}%;" title="${when} · 첫반응 ${m.ttfb}ms · ${m.cps}자/초"></div>`;
+        }).join('');
+
+        if (tableEl) {
+            tableEl.innerHTML = `
+                <tr><td>측정된 응답 수</td><td>${metrics.length}회</td></tr>
+                <tr><td>첫 반응 중간값</td><td>${baselineTtfb} ms</td></tr>
+                <tr><td>최근 5회 첫 반응</td><td>${recentTtfb} ms</td></tr>
+                <tr><td>생성 속도 중간값</td><td>${baselineCps} 자/초</td></tr>
+                <tr><td>마지막 측정</td><td>${new Date(metrics[metrics.length - 1].ts).toLocaleString()}</td></tr>
+            `;
+        }
+    }
+
+    // ===================== 출석 도우미 =====================
+    // 케이브덕 출석 엔드포인트는 공개 문서가 없다. 그래서 추측해서 요청을 보내는 대신,
+    // 사용자가 화면에서 직접 출석을 한 번 누를 때 그 요청을 스니퍼가 학습하고,
+    // 이후에는 같은 요청을 재현하는 방식으로 동작한다. (추측으로 아무 주소나 찌르지 않는다)
+    function renderAttendanceStatus() {
+        const el = document.getElementById('cd-attend-status');
+        if (!el) return;
+
+        const recipe = learnedRecipes.attendance;
+        const last = GM_getValue('caveduck_last_attendance', null);
+        const lastText = last ? `마지막 실행: ${new Date(last).toLocaleString()}` : '아직 실행 기록 없음';
+
+        if (!recipe) {
+            el.innerHTML = `<span style="color:#ffb347;">아직 출석 요청을 학습하지 못했습니다.</span> 케이브덕 화면에서 출석을 한 번 직접 눌러주세요. · ${lastText}`;
+        } else {
+            el.innerHTML = `<span style="color:#3ddc73;">학습 완료</span> — <code style="font-size:10.5px; color:#888;">${escapeHtml(recipe.method)} ${escapeHtml(String(recipe.url).slice(0, 70))}</code> · ${lastText}`;
+        }
+    }
+
+    async function runAttendance(manual) {
+        const el = document.getElementById('cd-attend-status');
+        const recipe = learnedRecipes.attendance;
+
+        if (!recipe || !recipe.url) {
+            if (manual) {
+                showFeedbackMessage('아직 출석 요청을 학습하지 못했습니다. 케이브덕에서 출석을 한 번 눌러주세요.');
+                // 학습이 없으면 화면의 버튼을 찾아 눌러보는 쪽으로 우회
+                findAndClickAttendanceButton();
+            }
+            return;
+        }
+
+        try {
+            const res = await gmRequest(recipe.url, {
+                method: recipe.method || 'POST',
+                headers: recipe.headers,
+                data: recipe.body || undefined
+            });
+            const ok = res.status >= 200 && res.status < 400;
+            GM_setValue('caveduck_last_attendance', Date.now());
+            renderAttendanceStatus();
+
+            if (el) {
+                el.innerHTML += `<br><span class="${ok ? 'cd-diag-ok' : 'cd-diag-bad'}">응답 ${res.status}</span> ${escapeHtml((res.responseText || '').slice(0, 120))}`;
+            }
+            if (manual) showFeedbackMessage(ok ? '출석 요청을 보냈습니다.' : `출석 요청 실패 (${res.status})`);
+        } catch (err) {
+            if (manual) showFeedbackMessage('출석 요청 중 오류: ' + (err && err.message ? err.message : String(err)));
+        }
+    }
+
+    // 화면에 실제로 출석 버튼이 떠 있으면 그것을 눌러준다 (가장 정직한 방법 - 사이트의 원래 흐름을 그대로 탄다)
+    function findAndClickAttendanceButton() {
+        const keywords = ['출석체크', '출석 체크', '출석하기', '출석', '보상 받기', '받기'];
+        const clickable = Array.from(document.querySelectorAll('button, [role="button"], a'));
+
+        for (const kw of keywords) {
+            const target = clickable.find(el => {
+                if (el.closest('#cd-panel-container, #cd-charinfo-panel')) return false;
+                const t = (el.innerText || '').trim();
+                return t === kw || (t.length <= 12 && t.includes(kw));
+            });
+            if (target) {
+                target.click();
+                showFeedbackMessage(`화면의 "${(target.innerText || '').trim()}" 버튼을 눌렀습니다. 이 요청을 학습합니다.`);
+                setTimeout(renderAttendanceStatus, 1500);
+                return true;
+            }
+        }
+        showFeedbackMessage('화면에서 출석 관련 버튼을 찾지 못했습니다. 출석 화면을 먼저 열어주세요.');
+        return false;
+    }
+
+    function maybeRunAutoAttendance() {
+        if (!config.autoAttendance) return;
+        if (!learnedRecipes.attendance) return;
+
+        const last = GM_getValue('caveduck_last_attendance', 0);
+        const lastDay = last ? new Date(last).toDateString() : null;
+        if (lastDay === new Date().toDateString()) return; // 오늘 이미 실행
+
+        runAttendance(false);
+    }
+
+    // ===================== 진단 / API 로그 =====================
+    function renderDiagLog() {
+        const logEl = document.getElementById('cd-diag-log');
+        const summaryEl = document.getElementById('cd-diag-summary');
+        if (!logEl) return;
+
+        if (summaryEl) {
+            const counts = { character: 0, talk: 0, hidden: 0, attendance: 0 };
+            netLog.forEach(e => e.tags.forEach(t => { if (counts[t] !== undefined) counts[t]++; }));
+            summaryEl.innerHTML = `
+                관찰된 요청 <b>${netLog.length}</b>건 · JSON 캐시 <b>${jsonCache.length}</b>건<br>
+                캐릭터 <b>${counts.character}</b> · 채팅 <b>${counts.talk}</b> · 숨김/차단 <b>${counts.hidden}</b> · 출석 <b>${counts.attendance}</b><br>
+                학습된 레시피: ${Object.keys(learnedRecipes).length ? escapeHtml(Object.keys(learnedRecipes).join(', ')) : '없음'}
+            `;
+        }
+
+        if (netLog.length === 0) {
+            logEl.innerHTML = `<div class="cd-diag-line">아직 관찰된 요청이 없습니다. 페이지를 새로고침하거나 캐릭터/채팅 화면을 이동해보세요.</div>`;
+            return;
+        }
+
+        logEl.innerHTML = netLog.map(e => {
+            const statusCls = (e.status >= 200 && e.status < 400) ? 'cd-diag-ok' : 'cd-diag-bad';
+            const tags = e.tags.map(t => `<span class="cd-diag-tag">${t}</span>`).join('');
+            const timing = e.ttfb ? ` · ${Math.round(e.ttfb)}ms` : '';
+            const bytes = e.bytes ? ` · ${e.bytes}B` : '';
+            let shortUrl = e.url;
+            try { const u = new URL(e.url, location.origin); shortUrl = u.pathname + (u.search || ''); } catch (err) { /* 원문 유지 */ }
+            return `<div class="cd-diag-line">${tags}<b>${escapeHtml(e.method)}</b> <span class="${statusCls}">${e.status}</span>${timing}${bytes}<br>${escapeHtml(shortUrl)}</div>`;
+        }).join('');
+    }
+
+    // 사용자가 그대로 복사해서 공유할 수 있는 텍스트 리포트.
+    // 인증 토큰이 새어나가지 않도록 헤더 값은 절대 포함하지 않는다.
+    function buildDiagReport() {
+        const lines = [];
+        lines.push('=== 케이브덕 매니저 진단 리포트 ===');
+        lines.push('시각: ' + new Date().toLocaleString());
+        lines.push('페이지: ' + location.pathname);
+        lines.push('학습된 레시피: ' + (Object.keys(learnedRecipes).join(', ') || '없음'));
+        lines.push('측정된 응답 수: ' + metrics.length);
+        lines.push('수집된 숨김/차단 핸들 수: ' + harvestedHandles.length);
+        lines.push('');
+        lines.push('--- 관찰된 요청 (최신순, 헤더/본문 제외) ---');
+        netLog.forEach(e => {
+            let shortUrl = e.url;
+            try { const u = new URL(e.url, location.origin); shortUrl = u.origin + u.pathname + (u.search || ''); } catch (err) { /* 원문 유지 */ }
+            lines.push(`[${e.tags.join(',') || '-'}] ${e.method} ${e.status} ${shortUrl}`);
+        });
+        return lines.join('\n');
     }
 
     // 정규식 특수문자 이스케이프 (사용자가 입력한 태그에 정규식 메타문자가 있어도 안전하게 처리)
@@ -1653,7 +2856,13 @@
     function applyAll() {
         const prefTagsList = config.preferTags.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
         const blockTagsList = config.blockedTags.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-        const blockCreatorsList = config.blockedCreators.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+        // 제작자 차단 목록은 반드시 @를 떼고 비교한다.
+        // 케이브덕 숨김/차단 목록은 "@zzazang" 형태로 표시되는데, 카드에서는 "zzazang"으로 표기되는
+        // 경우가 있어서 @가 붙은 채로 비교하면 영원히 매칭되지 않았다. (이전 버전의 실제 버그)
+        const blockCreatorsList = config.blockedCreators
+            .split(',')
+            .map(s => normalizeHandle(s))
+            .filter(Boolean);
 
         const matchPrefTags = buildTagMatcher(prefTagsList, config.preferBroadMatch);
         const matchBlockTags = buildTagMatcher(blockTagsList, config.blockedBroadMatch);
@@ -1693,7 +2902,10 @@
 
             // (A) 제작자 차단 - 계정명/슬러그 매칭 시 카드 전체를 완전히 숨김 (가장 우선순위 높음)
             if (blockCreatorsList.length > 0) {
-                const matchedCreators = blockCreatorsList.filter(name => creatorText.includes(name));
+                const normalizedCreator = normalizeHandle(creatorText);
+                const matchedCreators = blockCreatorsList.filter(name =>
+                    normalizedCreator === name || normalizedCreator.includes(name)
+                );
                 if (matchedCreators.length > 0) {
                     card.classList.add('cd-creator-blocked-card');
                     stats.creatorBlocked++;
@@ -1764,16 +2976,15 @@
             utilityTimeout = setTimeout(() => {
                 injectChatroomUtility();
 
-                // 케이브덕 "차단·숨김 관리" 창 자동 동기화 감지 (체크박스가 켜져 있을 때만)
+                // 케이브덕 "숨김/차단 관리" 창이 화면에 있는 동안 조용히 계속 수집.
+                // 우리 패널을 누를 필요가 없으므로 케이브덕 모달이 닫히지 않는다.
                 if (config.syncCaveduckHidden) {
-                    const dialogOpen = !!findCaveduckHiddenDialog();
-                    if (dialogOpen && !autoSyncDialogSeen) {
-                        autoSyncDialogSeen = true;
-                        syncBlockedCreatorsFromDialog(false);
-                    } else if (!dialogOpen) {
-                        autoSyncDialogSeen = false;
-                    }
+                    harvestHiddenListPassively();
                 }
+
+                // 케이브덕 모달이 열려 있으면 우리 오버레이(어두운 배경)를 걷어서
+                // 모달을 가리거나 클릭을 훔치지 않게 한다.
+                updateOverlaySuppression();
             }, 300);
 
             if (updateTimeout) clearTimeout(updateTimeout);
@@ -1783,14 +2994,36 @@
         observer.observe(document.body, { childList: true, subtree: true });
     }
 
+    // 케이브덕 모달이 열려 있는 동안에는 우리 오버레이를 비활성화한다.
+    // (오버레이가 화면 전체를 덮고 있으면 모달의 버튼 클릭 자체가 우리 쪽으로 먹혀버린다)
+    function updateOverlaySuppression() {
+        const overlay = document.getElementById('cd-overlay');
+        if (!overlay) return;
+        const modalOpen = !!findHiddenListContainer();
+        if (modalOpen) {
+            overlay.style.setProperty('pointer-events', 'none', 'important');
+            overlay.style.setProperty('background', 'transparent', 'important');
+            overlay.style.setProperty('backdrop-filter', 'none', 'important');
+        } else {
+            overlay.style.removeProperty('pointer-events');
+            overlay.style.removeProperty('background');
+            overlay.style.removeProperty('backdrop-filter');
+        }
+    }
+
     function init() {
         createUI();
         setTimeout(() => {
             applyAll();
             refreshServerStatus();
             startObserver();
+            maybeRunAutoAttendance();
         }, 800);
     }
+
+    // 네트워크 후킹은 페이지 스크립트보다 먼저 걸어야 초기 로딩 요청까지 관찰할 수 있다.
+    // 그래서 @run-at을 document-start로 옮기고, 여기서 즉시 설치한다.
+    installNetworkSniffer();
 
     if (document.readyState === 'complete' || document.readyState === 'interactive') {
         init();
