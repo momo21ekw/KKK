@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         케덕 6. 제작 점검기 (Prompt Watch 대체)
+// @name         케덕 6. HTML 점검
 // @namespace    caveduck-manager
-// @version      1.0
-// @description  캐릭터 제작물 전체 점검. 케덕 에디터가 실제로 지원하지 않는 태그·CSS 색출, 모바일 깨짐 예측, 모바일 실물 미리보기, 문체 검사, 오타 검수, 위젯 상태창 점검, 글자수 한도 확인.
+// @version      2.0
+// @description  소개란·코멘트란 HTML 점검. 케덕 에디터가 실제로 지워버리는 태그와 먹지 않는 CSS를 색출하고, 모바일 깨짐을 예측하고, 실제 모바일 폭으로 미리보기를 그립니다. 글자수 한도도 확인합니다.
 // @match        *://caveduck.io/*
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -18,7 +18,7 @@
 
     /* ===================== 케덕 에디터 실제 제약 =====================
        코멘트란·소개란 기준. 이 목록이 이 스크립트의 핵심 가치다.
-       Prompt Watch가 안 잡아주는 "케덕에서 실제로 깨지는 것"을 여기서 잡는다. */
+       케덕 에디터에 붙여넣었을 때 실제로 깨지거나 사라지는 것을 잡는다. */
     const BANNED_TAGS = ['script', 'iframe', 'svg', 'a', 'form', 'input', 'textarea', 'select',
         'button', 'style', 'link', 'meta', 'base', 'applet', 'object', 'embed', 'math',
         'li', 'ul', 'h1', 'h2', 'head', 'body', 'html'];
@@ -41,39 +41,90 @@
         { re: /linear-gradient|radial-gradient/i, name: '그라디언트', why: '미지원. 색상 블록을 겹쳐 쌓아 흉내내세요' }
     ];
 
-    const TYPOS = [
-        ['되요', '돼요'], ['뵈요', '봬요'], ['몇일', '며칠'], ['어떻해', '어떡해'],
-        ['금새', '금세'], ['있읍니다', '있습니다'], ['역활', '역할'], ['왠일', '웬일'],
-        ['오랫만', '오랜만'], ['뭐에요', '뭐예요'], ['설레임', '설렘'], ['가르키', '가리키'],
-        ['희안', '희한'], ['어의없', '어이없'], ['문안하', '무난하'], ['갈께', '갈게'],
-        ['할께', '할게'], ['들이키', '들이켜'], ['맞추다시피', '맞다시피'], ['에일리언', '에이리언'],
-        ['한웅큼', '한 움큼'], ['부수다시피', '부술 듯이'], ['치루', '치르'], ['개구장이', '개구쟁이']
-    ];
-
     const LIMIT_DESC = 15000;    // 제작자 설명란
     const LIMIT_COMMENT = 30000; // 코멘트란
 
     /* ===================== 공용 런처 독 ===================== */
-    function getDock() {
+    const CD_SLOT = 6;
+
+    function cdDock() {
         let dock = document.getElementById('cd-dock');
         if (dock) return dock;
         dock = document.createElement('div');
         dock.id = 'cd-dock';
-        let top = 30;
-        try { const s = JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); if (s) top = s.top; } catch (e) {}
-        dock.style.cssText = `position:fixed; right:0; top:${top}%; z-index:2147483000;
-            display:flex; flex-direction:column; gap:4px; align-items:flex-end; padding:4px 0;`;
+        let top = 28;
+        try { const s = JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); if (s && s.top) top = s.top; } catch (e) {}
+        dock.style.cssText = 'position:fixed; right:0; top:' + top + '%; z-index:2147483600;' +
+            'display:flex; flex-direction:column; gap:3px; align-items:flex-end; padding:3px 0; transition:right .18s, opacity .18s;';
         document.body.appendChild(dock);
+        cdDragSetup(dock);
+        cdOverlapWatch(dock);
         return dock;
     }
-    function addLauncher(label, title, color, onClick) {
+
+    function cdDragSetup(dock) {
+        const grip = document.createElement('div');
+        grip.textContent = '⠿';
+        grip.title = '드래그해서 위치 옮기기';
+        grip.dataset.slot = '0';
+        grip.style.cssText = 'width:18px; height:15px; line-height:15px; text-align:center; color:#999;' +
+            'cursor:grab; font-size:11px; background:rgba(0,0,0,.55); border-radius:4px 0 0 4px; user-select:none;';
+        dock.appendChild(grip);
+        let on = false, sy = 0, st = 0;
+        grip.addEventListener('mousedown', (e) => {
+            on = true; sy = e.clientY; st = dock.getBoundingClientRect().top;
+            e.preventDefault(); e.stopPropagation();
+        });
+        document.addEventListener('mousemove', (e) => {
+            if (!on) return;
+            const p = Math.max(1, Math.min(90, ((st + e.clientY - sy) / window.innerHeight) * 100));
+            dock.style.top = p + '%';
+        });
+        document.addEventListener('mouseup', () => {
+            if (!on) return;
+            on = false;
+            try { localStorage.setItem('cd_dock_pos', JSON.stringify({ top: parseFloat(dock.style.top) })); } catch (e) {}
+        });
+    }
+
+    // 케덕은 닫힌 모달도 DOM에 남겨두므로 존재 여부로 판단하면 독이 영구히 숨는다.
+    function cdOverlapWatch(dock) {
+        setInterval(() => {
+            const r = dock.getBoundingClientRect();
+            let hide = false;
+            document.querySelectorAll('[role="dialog"], [role="menu"], [aria-modal="true"]').forEach(m => {
+                if (hide) return;
+                if (m.id && m.id.indexOf('cd') === 0) return;
+                if (m.closest('#cd-dock')) return;
+                const state = m.getAttribute('data-state');
+                if (state && state !== 'open') return;
+                const mr = m.getBoundingClientRect();
+                if (mr.width < 24 || mr.height < 24) return;
+                if (mr.right > r.left && mr.left < r.right && mr.bottom > r.top && mr.top < r.bottom) hide = true;
+            });
+            dock.style.opacity = hide ? '0' : '1';
+            dock.style.pointerEvents = hide ? 'none' : 'auto';
+        }, 500);
+    }
+
+    function cdAddLauncher(slot, label, title, color, onClick) {
+        const dock = cdDock();
         const b = document.createElement('button');
         b.type = 'button'; b.textContent = label; b.title = title;
-        b.style.cssText = `width:34px; height:34px; border:none; border-radius:10px 0 0 10px; cursor:pointer;
-            background:${color}; color:#111; font-size:15px; line-height:1; box-shadow:-2px 2px 8px rgba(0,0,0,.5);`;
+        b.dataset.slot = String(slot);
+        b.style.cssText = 'width:32px; height:32px; border:none; border-radius:9px 0 0 9px; cursor:pointer;' +
+            'background:' + color + '; color:#111; font-size:14px; line-height:1; flex:0 0 auto; position:relative;' +
+            'box-shadow:-2px 2px 7px rgba(0,0,0,.5);';
         b.addEventListener('click', e => { e.stopPropagation(); onClick(); });
-        getDock().appendChild(b);
+        dock.appendChild(b);
+        Array.from(dock.children)
+            .sort((x, y) => (+x.dataset.slot || 99) - (+y.dataset.slot || 99))
+            .forEach(el => dock.appendChild(el));
         return b;
+    }
+
+    function cdDockOffset(px) {
+        cdDock().style.right = (px || 0) + 'px';
     }
 
     GM_addStyle(`
@@ -248,21 +299,7 @@
                 `소개란 한도 ${LIMIT_DESC.toLocaleString()}자는 넘었습니다. 코멘트란(${LIMIT_COMMENT.toLocaleString()}자)에는 들어갑니다.`, '');
         }
 
-        /* --- 4. 등장인물 설명 --- */
-        const nameLike = text.match(/(?:^|\n)\s*[·•\-*]?\s*([가-힣]{2,4})\s*[:：\-–]\s*/g) || [];
-        const headings = (html.match(/font-weight\s*:\s*(bold|[6-9]00)/gi) || []).length;
-        // 짧은 조각(세계관 한 블록 등)에까지 잔소리하면 노이즈가 되므로,
-        // 전체 소개문 수준의 분량일 때만 인물 설명 유무를 따진다.
-        if (plainLen > 400 && nameLike.length === 0 && !/등장|인물|캐릭터|NPC/i.test(text)) {
-            add('tip', '내용', '등장인물 설명이 안 보입니다',
-                '"이름: 설명" 형태의 인물 소개나 등장인물 항목이 감지되지 않았습니다. 다인물 물이라면 인물별 블록을 넣어주세요.', '');
-        }
-        if (nameLike.length >= 3 && headings < 2) {
-            add('tip', '내용', `인물 ${nameLike.length}명인데 구분 스타일이 약합니다`,
-                '인물마다 굵은 제목 + 여백(margin-bottom:15px)으로 블록을 나누면 훨씬 읽기 좋습니다.', '');
-        }
-
-        /* --- 5. 위젯 상태창 --- */
+        /* --- 4. 위젯 상태창 --- */
         const looksStatus = /상태창|호감도|HP|체력|스탯|게이지|진행도|LV\.?|레벨/i.test(text);
         if (looksStatus) {
             if (root && /display\s*:\s*(inline-)?flex/i.test(html)) {
@@ -278,59 +315,6 @@
                     '두꺼운 보더(8~12px)나 중첩 div 보더로 상태창 영역을 시각적으로 분리하면 좋습니다.', '');
             }
         }
-
-        /* --- 6. 문체 --- */
-        const italic = (html.match(/<(i|em)[\s>]/gi) || []).length + (text.match(/\*[^*\n]{2,40}\*/g) || []).length;
-        if (italic > 0) {
-            add('tip', '문체', `이탤릭 표현 ${italic}곳`,
-                '케덕 환경에서는 이탤릭체를 지양하는 편이 읽기 좋습니다. 굵기나 색으로 강조를 대체하세요.', '');
-        }
-        const sentences = text.split(/(?<=[.!?。…])\s+|\n+/).map(s => s.trim()).filter(s => s.length > 1);
-        if (sentences.length) {
-            const avgLen = Math.round(sentences.reduce((a, s) => a + s.length, 0) / sentences.length);
-            const tooLong = sentences.filter(s => s.length > 150);
-            if (avgLen > 110) {
-                add('tip', '문체', `문장 평균 ${avgLen}자`,
-                    '문장이 전반적으로 깁니다. 모바일에서는 80~100자 정도가 읽기 편합니다.', '');
-            }
-            if (tooLong.length) {
-                add('warn', '문체', `150자 넘는 문장 ${tooLong.length}개`,
-                    '한 문장이 너무 길면 모델이 문맥을 흘립니다. 끊어 쓰세요.',
-                    tooLong[0].slice(0, 70) + '…');
-            }
-            // 같은 어미/시작 반복
-            const starts = {};
-            sentences.forEach(s => {
-                const k = s.slice(0, 4);
-                starts[k] = (starts[k] || 0) + 1;
-            });
-            const repeated = Object.entries(starts).filter(([, n]) => n >= 4);
-            if (repeated.length) {
-                add('tip', '문체', `같은 어구로 시작하는 문장 반복`,
-                    `"${repeated[0][0]}..." 로 시작하는 문장이 ${repeated[0][1]}번 나옵니다. 모델이 이 패턴을 따라 씁니다.`, '');
-            }
-        }
-
-        /* --- 7. 오타 / 표기 --- */
-        TYPOS.forEach(([bad, good]) => {
-            if (text.includes(bad)) {
-                add('warn', '오타', `"${bad}" → "${good}"`, '흔한 표기 오류입니다.', bad);
-            }
-        });
-        if (/[ \t]{2,}/.test(text)) add('tip', '오타', '연속된 공백', '공백이 2칸 이상 붙은 곳이 있습니다.', '');
-        if (/\s+[,.!?]/.test(text)) add('tip', '오타', '문장부호 앞 공백', '"단어 ," 처럼 부호 앞에 공백이 있습니다.', '');
-        if (/[!?]{3,}/.test(text)) add('tip', '오타', '문장부호 3개 이상 연속', '!!! ??? 같은 표기는 톤을 흐트립니다.', '');
-        if (/(?:^|[^ㄱ-ㅎ가-힣])[ㄱ-ㅎㅏ-ㅣ](?:[^ㄱ-ㅎㅏ-ㅣ]|$)/.test(text)) {
-            add('warn', '오타', '자모가 홀로 남은 곳', '"ㅇ" 처럼 조립되지 않은 낱자가 섞여 있습니다.', '');
-        }
-        [['(', ')'], ['[', ']'], ['{', '}'], ['「', '」'], ['『', '』'], ['<', '>']].forEach(([o, c]) => {
-            if (o === '<') return; // HTML 태그와 구분이 안 되므로 제외
-            const a = (text.match(new RegExp('\\' + o, 'g')) || []).length;
-            const b = (text.match(new RegExp('\\' + c, 'g')) || []).length;
-            if (a !== b) add('warn', '오타', `${o}${c} 짝이 안 맞습니다`, `여는 것 ${a}개 / 닫는 것 ${b}개`, '');
-        });
-        const dq = (text.match(/"/g) || []).length;
-        if (dq % 2 === 1) add('warn', '오타', '따옴표(")가 홀수 개', '대사 따옴표가 하나 빠졌을 수 있습니다.', '');
 
         return { issues, plainLen, htmlLen: html.length };
     }
@@ -352,7 +336,7 @@
     }
 
     /* ===================== 페이지에서 입력 필드 수집 ===================== */
-    // 제작/수정 화면의 textarea 내용을 그대로 가져온다. (Prompt Watch가 붙어 있는 화면)
+    // 제작/수정 화면의 textarea 내용을 그대로 가져온다.
     function collectFields() {
         const out = [];
         document.querySelectorAll('textarea').forEach((ta, i) => {
@@ -380,7 +364,7 @@
         panel.id = 'cdp-panel';
         panel.innerHTML = `
             <div class="cdp-head">
-                <b>제작 점검기</b>
+                <b>HTML 점검</b>
                 <button class="cdp-mini" id="cdp-close">✕</button>
             </div>
             <div class="cdp-tabs">
@@ -393,7 +377,10 @@
         ['mousedown', 'pointerdown', 'click', 'touchstart'].forEach(t =>
             panel.addEventListener(t, e => e.stopPropagation()));
 
-        panel.querySelector('#cdp-close').addEventListener('click', () => panel.classList.remove('on'));
+        panel.querySelector('#cdp-close').addEventListener('click', () => {
+            panel.classList.remove('on');
+            cdDockOffset(0);
+        });
         panel.querySelectorAll('.cdp-tabs button').forEach(b => {
             b.addEventListener('click', () => {
                 panel.querySelectorAll('.cdp-tabs button').forEach(x => x.classList.remove('on'));
@@ -449,7 +436,7 @@
         const score = Math.max(0, 100 - fatal * 13 - warn * 5 - tip * 2);
         const cls = score >= 85 ? 'cdp-good' : (score >= 60 ? 'cdp-mid' : 'cdp-bad');
 
-        const groups = ['케덕 제약', '모바일', '위젯', '구조', '내용', '문체', '오타'];
+        const groups = ['케덕 제약', '모바일', '위젯', '구조'];
         const res = body.querySelector('#cdp-result');
 
         res.innerHTML = `
@@ -478,8 +465,8 @@
                         </div>`).join('')}</div>`;
                 }).join('')}
             <div class="cdp-note">
-                판정 기준은 케덕 에디터의 실제 제약(인라인 style만 허용, flex·grid·position·overflow·opacity·transform·filter 미지원,
-                일부 태그 자동 삭제, 주석 자동 삭제)입니다. 케덕의 Prompt Watch는 이 부분을 봐주지 않습니다.
+                판정 기준은 케덕 에디터의 실제 제약입니다: 인라인 style만 허용, flex·grid·position·overflow·opacity·transform·filter 미지원,
+                일부 태그 자동 삭제, 주석 자동 삭제. 문체·오타·지침 점검은 7번 스크립트에서 합니다.
             </div>
         `;
     }
@@ -525,8 +512,9 @@
 
     function start() {
         build();
-        addLauncher('🔍', '제작 점검기 (Prompt Watch 대체)', '#e8c84a', () => {
+        cdAddLauncher(CD_SLOT, '🧱', 'HTML 점검 — 소개란/코멘트란', '#e8c84a', () => {
             const on = panel.classList.toggle('on');
+            cdDockOffset(on ? panel.offsetWidth : 0);
             if (on) render();
         });
     }

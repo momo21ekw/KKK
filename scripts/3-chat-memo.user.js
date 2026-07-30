@@ -37,26 +37,86 @@
     function isChatRoom() { return /\/talk\//.test(location.pathname); }
 
     /* ===================== 공용 런처 독 ===================== */
-    function getDock() {
+    const CD_SLOT = 3;
+
+    function cdDock() {
         let dock = document.getElementById('cd-dock');
         if (dock) return dock;
         dock = document.createElement('div');
         dock.id = 'cd-dock';
-        let top = 30;
-        try { const s = JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); if (s) top = s.top; } catch (e) {}
-        dock.style.cssText = `position:fixed; right:0; top:${top}%; z-index:2147483000;
-            display:flex; flex-direction:column; gap:4px; align-items:flex-end; padding:4px 0;`;
+        let top = 28;
+        try { const s = JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); if (s && s.top) top = s.top; } catch (e) {}
+        dock.style.cssText = 'position:fixed; right:0; top:' + top + '%; z-index:2147483600;' +
+            'display:flex; flex-direction:column; gap:3px; align-items:flex-end; padding:3px 0; transition:right .18s, opacity .18s;';
         document.body.appendChild(dock);
+        cdDragSetup(dock);
+        cdOverlapWatch(dock);
         return dock;
     }
-    function addLauncher(label, title, color, onClick) {
+
+    function cdDragSetup(dock) {
+        const grip = document.createElement('div');
+        grip.textContent = '⠿';
+        grip.title = '드래그해서 위치 옮기기';
+        grip.dataset.slot = '0';
+        grip.style.cssText = 'width:18px; height:15px; line-height:15px; text-align:center; color:#999;' +
+            'cursor:grab; font-size:11px; background:rgba(0,0,0,.55); border-radius:4px 0 0 4px; user-select:none;';
+        dock.appendChild(grip);
+        let on = false, sy = 0, st = 0;
+        grip.addEventListener('mousedown', (e) => {
+            on = true; sy = e.clientY; st = dock.getBoundingClientRect().top;
+            e.preventDefault(); e.stopPropagation();
+        });
+        document.addEventListener('mousemove', (e) => {
+            if (!on) return;
+            const p = Math.max(1, Math.min(90, ((st + e.clientY - sy) / window.innerHeight) * 100));
+            dock.style.top = p + '%';
+        });
+        document.addEventListener('mouseup', () => {
+            if (!on) return;
+            on = false;
+            try { localStorage.setItem('cd_dock_pos', JSON.stringify({ top: parseFloat(dock.style.top) })); } catch (e) {}
+        });
+    }
+
+    // 케덕은 닫힌 모달도 DOM에 남겨두므로 존재 여부로 판단하면 독이 영구히 숨는다.
+    function cdOverlapWatch(dock) {
+        setInterval(() => {
+            const r = dock.getBoundingClientRect();
+            let hide = false;
+            document.querySelectorAll('[role="dialog"], [role="menu"], [aria-modal="true"]').forEach(m => {
+                if (hide) return;
+                if (m.id && m.id.indexOf('cd') === 0) return;
+                if (m.closest('#cd-dock')) return;
+                const state = m.getAttribute('data-state');
+                if (state && state !== 'open') return;
+                const mr = m.getBoundingClientRect();
+                if (mr.width < 24 || mr.height < 24) return;
+                if (mr.right > r.left && mr.left < r.right && mr.bottom > r.top && mr.top < r.bottom) hide = true;
+            });
+            dock.style.opacity = hide ? '0' : '1';
+            dock.style.pointerEvents = hide ? 'none' : 'auto';
+        }, 500);
+    }
+
+    function cdAddLauncher(slot, label, title, color, onClick) {
+        const dock = cdDock();
         const b = document.createElement('button');
         b.type = 'button'; b.textContent = label; b.title = title;
-        b.style.cssText = `width:34px; height:34px; border:none; border-radius:10px 0 0 10px; cursor:pointer;
-            background:${color}; color:#111; font-size:15px; line-height:1; box-shadow:-2px 2px 8px rgba(0,0,0,.5);`;
+        b.dataset.slot = String(slot);
+        b.style.cssText = 'width:32px; height:32px; border:none; border-radius:9px 0 0 9px; cursor:pointer;' +
+            'background:' + color + '; color:#111; font-size:14px; line-height:1; flex:0 0 auto; position:relative;' +
+            'box-shadow:-2px 2px 7px rgba(0,0,0,.5);';
         b.addEventListener('click', e => { e.stopPropagation(); onClick(); });
-        getDock().appendChild(b);
+        dock.appendChild(b);
+        Array.from(dock.children)
+            .sort((x, y) => (+x.dataset.slot || 99) - (+y.dataset.slot || 99))
+            .forEach(el => dock.appendChild(el));
         return b;
+    }
+
+    function cdDockOffset(px) {
+        cdDock().style.right = (px || 0) + 'px';
     }
 
     GM_addStyle(`
@@ -130,7 +190,7 @@
             panel.addEventListener(t, e => e.stopPropagation()));
 
         const q = s => panel.querySelector(s);
-        q('#cdn-close').addEventListener('click', () => panel.classList.remove('on'));
+        q('#cdn-close').addEventListener('click', () => { panel.classList.remove('on'); cdDockOffset(0); });
         q('#cdn-q').addEventListener('input', e => { query = e.target.value; render(); });
         q('#cdn-new').addEventListener('click', () => openEditor(null));
         q('#cdn-cancel').addEventListener('click', () => closeEditor());
@@ -255,7 +315,10 @@
     function start() {
         if (!isChatRoom()) return;
         build();
-        addLauncher('📝', '메모 보관함', '#b79dff', () => panel.classList.toggle('on'));
+        cdAddLauncher(CD_SLOT, '📝', '메모 보관함', '#b79dff', () => {
+            const on = panel.classList.toggle('on');
+            cdDockOffset(on ? panel.offsetWidth : 0);
+        });
     }
 
     if (document.readyState === 'loading') {

@@ -32,74 +32,97 @@
     let stats = { total: 0, blind: 0, hot: 0, hidden: 0 };
     let chipRender = {};
 
-    /* ===================== 공용: 런처 독 =====================
-       6개 스크립트가 각자 파일로 분리되어 있어도 버튼이 겹치지 않게,
-       같은 오리진의 공유 DOM 컨테이너 하나에 나란히 꽂는다.
-       위치는 localStorage에 저장해서 스크립트 간에 같이 움직인다. */
-    function getDock() {
+    /* ===================== 공용 런처 독 =====================
+       스크립트를 몇 개 깔든 버튼이 한 줄로, 항상 같은 순서로 놓이게 한다.
+       slot 번호가 작은 것이 위. 실행 순서와 무관하게 매번 재정렬한다. */
+    const CD_SLOT = 1;
+
+    function cdDock() {
         let dock = document.getElementById('cd-dock');
         if (dock) return dock;
 
         dock = document.createElement('div');
         dock.id = 'cd-dock';
-        const saved = (() => {
-            try { return JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); } catch (e) { return null; }
-        })();
-        dock.style.cssText = `position:fixed; right:0; top:${saved ? saved.top : 30}%; z-index:2147483000;
-            display:flex; flex-direction:column; gap:4px; align-items:flex-end; padding:4px 0;`;
+        let top = 28;
+        try { const s = JSON.parse(localStorage.getItem('cd_dock_pos') || 'null'); if (s && s.top) top = s.top; } catch (e) {}
+        dock.style.cssText = 'position:fixed; right:0; top:' + top + '%; z-index:2147483600;' +
+            'display:flex; flex-direction:column; gap:3px; align-items:flex-end; padding:3px 0; transition:right .18s, opacity .18s;';
         document.body.appendChild(dock);
-
-        // 독 전체를 세로로 드래그 이동 (케덕 UI를 가리면 옮길 수 있게)
-        let dragging = false, startY = 0, startTop = 0;
-        const grip = document.createElement('div');
-        grip.textContent = '⠿';
-        grip.title = '드래그해서 위치 옮기기';
-        grip.style.cssText = `width:16px; text-align:center; color:#888; cursor:grab; font-size:11px;
-            background:rgba(0,0,0,.5); border-radius:4px 0 0 4px; user-select:none;`;
-        grip.addEventListener('mousedown', (e) => {
-            dragging = true; startY = e.clientY; startTop = dock.getBoundingClientRect().top;
-            e.preventDefault(); e.stopPropagation();
-        });
-        document.addEventListener('mousemove', (e) => {
-            if (!dragging) return;
-            const pct = Math.max(2, Math.min(88, ((startTop + e.clientY - startY) / window.innerHeight) * 100));
-            dock.style.top = pct + '%';
-        });
-        document.addEventListener('mouseup', () => {
-            if (!dragging) return;
-            dragging = false;
-            try { localStorage.setItem('cd_dock_pos', JSON.stringify({ top: parseFloat(dock.style.top) })); } catch (e) {}
-        });
-        dock.appendChild(grip);
+        cdDragSetup(dock);
+        cdOverlapWatch(dock);
         return dock;
     }
 
-    // 케덕 자체 모달/드롭다운이 열려 있으면 독을 숨긴다.
-    // (예전엔 이 버튼이 케덕 메뉴 위에 겹쳐서 메뉴 클릭 자체를 방해했다)
-    function watchDockVisibility() {
-        setInterval(() => {
-            const dock = document.getElementById('cd-dock');
-            if (!dock) return;
-            const modal = document.querySelector('[role="dialog"], [role="menu"], [aria-modal="true"]');
-            dock.style.opacity = modal ? '0' : '1';
-            dock.style.pointerEvents = modal ? 'none' : 'auto';
-        }, 400);
+    function cdDragSetup(dock) {
+        const grip = document.createElement('div');
+        grip.textContent = '⠿';
+        grip.title = '드래그해서 위치 옮기기';
+        grip.dataset.slot = '0';
+        grip.style.cssText = 'width:18px; height:15px; line-height:15px; text-align:center; color:#999;' +
+            'cursor:grab; font-size:11px; background:rgba(0,0,0,.55); border-radius:4px 0 0 4px; user-select:none;';
+        dock.appendChild(grip);
+
+        let on = false, sy = 0, st = 0;
+        grip.addEventListener('mousedown', (e) => {
+            on = true; sy = e.clientY; st = dock.getBoundingClientRect().top;
+            e.preventDefault(); e.stopPropagation();
+        });
+        document.addEventListener('mousemove', (e) => {
+            if (!on) return;
+            const p = Math.max(1, Math.min(90, ((st + e.clientY - sy) / window.innerHeight) * 100));
+            dock.style.top = p + '%';
+        });
+        document.addEventListener('mouseup', () => {
+            if (!on) return;
+            on = false;
+            try { localStorage.setItem('cd_dock_pos', JSON.stringify({ top: parseFloat(dock.style.top) })); } catch (e) {}
+        });
     }
 
-    function addLauncher(label, title, color, onClick) {
-        const dock = getDock();
+    // 이전 버전은 role=dialog 가 문서에 하나라도 있으면 독을 숨겼다.
+    // 케덕은 Radix UI를 써서 "닫힌" 모달도 DOM에 남겨두기 때문에,
+    // 메인 화면에서 독이 아예 안 보이는 원인이었다. (실제로 보고된 증상)
+    // 이제는 화면에 실제로 보이고 독과 좌표까지 겹치는 경우에만 비켜준다.
+    function cdOverlapWatch(dock) {
+        setInterval(() => {
+            const r = dock.getBoundingClientRect();
+            let hide = false;
+            document.querySelectorAll('[role="dialog"], [role="menu"], [aria-modal="true"]').forEach(m => {
+                if (hide) return;
+                if (m.id && m.id.indexOf('cd') === 0) return;
+                if (m.closest('#cd-dock')) return;
+                const state = m.getAttribute('data-state');
+                if (state && state !== 'open') return;
+                const mr = m.getBoundingClientRect();
+                if (mr.width < 24 || mr.height < 24) return;
+                if (mr.right > r.left && mr.left < r.right && mr.bottom > r.top && mr.top < r.bottom) hide = true;
+            });
+            dock.style.opacity = hide ? '0' : '1';
+            dock.style.pointerEvents = hide ? 'none' : 'auto';
+        }, 500);
+    }
+
+    function cdAddLauncher(slot, label, title, color, onClick) {
+        const dock = cdDock();
         const b = document.createElement('button');
         b.type = 'button';
         b.textContent = label;
         b.title = title;
-        b.style.cssText = `width:34px; height:34px; border:none; border-radius:10px 0 0 10px; cursor:pointer;
-            background:${color}; color:#111; font-size:16px; line-height:1; box-shadow:-2px 2px 8px rgba(0,0,0,.5);
-            transition:width .15s;`;
-        b.addEventListener('mouseenter', () => { b.style.width = '42px'; });
-        b.addEventListener('mouseleave', () => { b.style.width = '34px'; });
+        b.dataset.slot = String(slot);
+        b.style.cssText = 'width:32px; height:32px; border:none; border-radius:9px 0 0 9px; cursor:pointer;' +
+            'background:' + color + '; color:#111; font-size:14px; line-height:1; flex:0 0 auto; position:relative;' +
+            'box-shadow:-2px 2px 7px rgba(0,0,0,.5);';
         b.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
         dock.appendChild(b);
+        Array.from(dock.children)
+            .sort((x, y) => (+x.dataset.slot || 99) - (+y.dataset.slot || 99))
+            .forEach(el => dock.appendChild(el));
         return b;
+    }
+
+    // 패널이 열리면 독을 패널 왼쪽으로 밀어서 버튼이 패널에 겹치지 않게 한다.
+    function cdDockOffset(px) {
+        cdDock().style.right = (px || 0) + 'px';
     }
 
     /* ===================== 스타일 ===================== */
@@ -229,7 +252,7 @@
 
         const q = (s) => p.querySelector(s);
 
-        q('#cdm-close').addEventListener('click', () => { p.style.display = 'none'; });
+        q('#cdm-close').addEventListener('click', () => { p.style.display = 'none'; cdDockOffset(0); });
         q('#cdm-banner').addEventListener('change', e => { cfg.hideBanner = e.target.checked; save(); });
         q('#cdm-broad-pref').addEventListener('change', e => { cfg.preferBroad = e.target.checked; save(); });
         q('#cdm-broad-blk').addEventListener('change', e => { cfg.blockedBroad = e.target.checked; save(); });
@@ -544,10 +567,11 @@
 
     function start() {
         const panel = buildPanel();
-        addLauncher('🎯', '메인 필터 (태그/제작자 차단)', '#FFD700', () => {
-            panel.style.display = panel.style.display === 'block' ? 'none' : 'block';
+        cdAddLauncher(CD_SLOT, '🎯', '메인 필터 — 태그 강조 / 제작자 차단', '#FFD700', () => {
+            const on = panel.style.display === 'block';
+            panel.style.display = on ? 'none' : 'block';
+            cdDockOffset(on ? 0 : panel.offsetWidth);
         });
-        watchDockVisibility();
 
         apply();
 
