@@ -58,7 +58,6 @@
             'display:flex; flex-direction:column; gap:3px; align-items:flex-end; padding:3px 0; transition:right .18s, opacity .18s;';
         document.body.appendChild(dock);
         cdDragSetup(dock);
-        cdOverlapWatch(dock);
         return dock;
     }
 
@@ -87,41 +86,44 @@
         });
     }
 
-    // 케덕은 닫힌 모달도 DOM에 남겨두므로 존재 여부로 판단하면 독이 영구히 숨는다.
-    function cdOverlapWatch(dock) {
-        setInterval(() => {
-            const r = dock.getBoundingClientRect();
-            let hide = false;
-            document.querySelectorAll('[role="dialog"], [role="menu"], [aria-modal="true"]').forEach(m => {
-                if (hide) return;
-                if (m.id && m.id.indexOf('cd') === 0) return;
-                if (m.closest('#cd-dock')) return;
-                const state = m.getAttribute('data-state');
-                if (state && state !== 'open') return;
-                const mr = m.getBoundingClientRect();
-                if (mr.width < 24 || mr.height < 24) return;
-                if (mr.right > r.left && mr.left < r.right && mr.bottom > r.top && mr.top < r.bottom) hide = true;
-            });
-            dock.style.opacity = hide ? '0' : '1';
-            dock.style.pointerEvents = hide ? 'none' : 'auto';
-        }, 500);
-    }
+    // 버튼은 어떤 상황에서도 숨기지 않는다.
+    // 이전 버전은 케덕 모달과 겹치면 숨겼는데, 케덕은 Radix UI라 닫힌 모달도 DOM에
+    // 남아 있어서 메인 화면에서 버튼이 아예 안 보이는 사고가 났다.
+    // 가리면 ⠿ 를 잡고 옮기면 된다. 숨기는 판단은 스크립트가 하지 않는다.
+    let cdSpec = null;
 
     function cdAddLauncher(slot, label, title, color, onClick) {
+        cdSpec = { slot, label, title, color, onClick };
+        return cdMountLauncher();
+    }
+
+    function cdMountLauncher() {
+        if (!cdSpec) return null;
         const dock = cdDock();
-        const b = document.createElement('button');
-        b.type = 'button'; b.textContent = label; b.title = title;
-        b.dataset.slot = String(slot);
-        b.style.cssText = 'width:32px; height:32px; border:none; border-radius:9px 0 0 9px; cursor:pointer;' +
-            'background:' + color + '; color:#111; font-size:14px; line-height:1; flex:0 0 auto; position:relative;' +
-            'box-shadow:-2px 2px 7px rgba(0,0,0,.5);';
-        b.addEventListener('click', e => { e.stopPropagation(); onClick(); });
+        let b = dock.querySelector('button[data-slot="' + cdSpec.slot + '"]');
+        if (b) return b;
+        b = document.createElement('button');
+        b.type = 'button'; b.textContent = cdSpec.label; b.title = cdSpec.title;
+        b.dataset.slot = String(cdSpec.slot);
+        b.style.cssText = 'width:34px; height:34px; border:none; border-radius:9px 0 0 9px; cursor:pointer;' +
+            'background:' + cdSpec.color + '; color:#111; font-size:15px; line-height:1; flex:0 0 auto; position:relative;' +
+            'box-shadow:-2px 2px 8px rgba(0,0,0,.6); outline:1px solid rgba(255,255,255,.25);';
+        b.addEventListener('click', e => { e.stopPropagation(); cdSpec.onClick(); });
         dock.appendChild(b);
         Array.from(dock.children)
             .sort((x, y) => (+x.dataset.slot || 99) - (+y.dataset.slot || 99))
             .forEach(el => dock.appendChild(el));
         return b;
     }
+
+    // 케덕은 SPA라서 화면을 갈아치울 때 버튼이 같이 날아갈 수 있다. 사라졌으면 다시 붙인다.
+    setInterval(() => {
+        if (!cdSpec) return;
+        const dock = document.getElementById('cd-dock');
+        if (!dock || !document.body.contains(dock) || !dock.querySelector('button[data-slot="' + cdSpec.slot + '"]')) {
+            cdMountLauncher();
+        }
+    }, 1500);
 
     function cdDockOffset(px) {
         cdDock().style.right = (px || 0) + 'px';
